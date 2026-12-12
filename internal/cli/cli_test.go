@@ -257,17 +257,23 @@ hooks:
 
 	// commit-msg policy failure via runHook
 	msgFile := filepath.Join(dir, "COMMIT_EDITMSG")
-	_ = os.WriteFile(msgFile, []byte("bad message"), 0600)
+	if err := os.WriteFile(msgFile, []byte("bad message"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	if err := runHook(runCmd, []string{"commit-msg", msgFile}); err == nil {
 		t.Error("expected policy failure for bad commit message")
 	}
-	_ = os.WriteFile(msgFile, []byte("feat: good"), 0600)
+	if err := os.WriteFile(msgFile, []byte("feat: good"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	if err := runHook(runCmd, []string{"commit-msg", msgFile}); err != nil {
 		t.Fatalf("expected commit-msg to pass: %v", err)
 	}
 
 	// runHook pre-push & clean-room --yes
-	_ = os.WriteFile(filepath.Join(dir, "hooks.yaml"), []byte("hooks:\n  pre-commit:\n    - name: ok\n      run: echo ok\n  pre-push:\n    - name: push-ok\n      run: echo push\n"), 0600)
+	if err := os.WriteFile(filepath.Join(dir, "hooks.yaml"), []byte("hooks:\n  pre-commit:\n    - name: ok\n      run: echo ok\n  pre-push:\n    - name: push-ok\n      run: echo push\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	if err := runHook(runCmd, []string{"pre-push"}); err != nil {
 		t.Fatalf("pre-push runHook failed: %v", err)
 	}
@@ -463,26 +469,40 @@ hooks:
 		t.Error("expected runMigrate error when hooks.yaml exists")
 	}
 	// Validate with warning only (missing tool)
-	_ = os.WriteFile(filepath.Join(dir, "hooks.yaml"), []byte("hooks:\n  pre-commit:\n    - name: warn-tool\n      tool: nonexistent-tool-xyz-999\n"), 0600)
+	if err := os.WriteFile(filepath.Join(dir, "hooks.yaml"), []byte("hooks:\n  pre-commit:\n    - name: warn-tool\n      tool: nonexistent-tool-xyz-999\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	if err := runValidate(validateCmd, nil); err != nil {
 		t.Errorf("validate with warning only should pass: %v", err)
 	}
 	// Validate with 0 hooks warning
-	_ = os.WriteFile(filepath.Join(dir, "hooks.yaml"), []byte("hooks: {}\n"), 0600)
+	if err := os.WriteFile(filepath.Join(dir, "hooks.yaml"), []byte("hooks: {}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	if err := runValidate(validateCmd, nil); err != nil {
 		t.Errorf("validate with 0 hooks should warn and pass: %v", err)
 	}
 	// runCacheClear & runPolicyClearCache & Execute version
-	_ = runCacheClear(cacheClearCmd, nil)
-	_ = runPolicyClearCache(policyClearCmd, nil)
+	if err := runCacheClear(cacheClearCmd, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := runPolicyClearCache(policyClearCmd, nil); err != nil {
+		t.Fatal(err)
+	}
 	rootCmd.SetArgs([]string{"version"})
-	_ = Execute()
+	if err := Execute(); err != nil {
+		t.Fatal(err)
+	}
 	// runHook with --fix and --no-fail-fast
-	_ = os.WriteFile(filepath.Join(dir, "hooks.yaml"), []byte("hooks:\n  pre-commit:\n    - name: ok\n      tool: go\n      args: [version]\n      fix_args: [version]\n"), 0600)
+	if err := os.WriteFile(filepath.Join(dir, "hooks.yaml"), []byte("hooks:\n  pre-commit:\n    - name: ok\n      tool: go\n      args: [version]\n      fix_args: [version]\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	fix = true
 	noFailFast = true
 	allFiles = true
-	_ = runHook(runCmd, []string{"pre-commit"})
+	if err := runHook(runCmd, []string{"pre-commit"}); err != nil {
+		t.Fatal(err)
+	}
 	fix = false
 	noFailFast = false
 	allFiles = false
@@ -492,7 +512,9 @@ hooks:
 	if err == nil {
 		origStdin := os.Stdin
 		os.Stdin = r
-		_, _ = w.WriteString("y\n")
+		if _, writeErr := w.WriteString("y\n"); writeErr != nil {
+			t.Fatal(writeErr)
+		}
 		_ = w.Close()
 		if !promptConfirm("confirm?") {
 			t.Error("expected promptConfirm to return true for 'y'")
@@ -502,18 +524,34 @@ hooks:
 	}
 
 	// runList with after dependency & runValidate with empty hook name
-	_ = os.WriteFile(filepath.Join(dir, "hooks.yaml"), []byte("hooks:\n  pre-commit:\n    - name: a\n      run: echo a\n    - name: b\n      run: echo b\n      after: a\n"), 0600)
-	_ = runList(listCmd, nil)
-	_ = os.WriteFile(filepath.Join(dir, "hooks.yaml"), []byte("hooks:\n  pre-commit:\n    - tool: go\n"), 0600)
-	_ = runValidate(validateCmd, nil)
+	if err := os.WriteFile(filepath.Join(dir, "hooks.yaml"), []byte("hooks:\n  pre-commit:\n    - name: a\n      run: echo a\n    - name: b\n      run: echo b\n      after: a\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runList(listCmd, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "hooks.yaml"), []byte("hooks:\n  pre-commit:\n    - tool: go\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runValidate(validateCmd, nil); err == nil {
+		t.Error("expected validation error for missing hook name")
+	}
 
 	// Re-run zsh/fish/powershell completion to cover existing profile / idempotency branches
-	_ = setupZsh()
-	_ = setupFish()
-	_ = setupPowerShell()
+	if err := setupZsh(); err != nil {
+		t.Fatal(err)
+	}
+	if err := setupFish(); err != nil {
+		t.Fatal(err)
+	}
+	if err := setupPowerShell(); err != nil {
+		t.Fatal(err)
+	}
 
 	// runHook passing with policy & quiet=false
-	_ = os.WriteFile(filepath.Join(dir, "hooks.yaml"), []byte("policies:\n  type: raw\n  localPolicies:\n    - name: ok\n      rules:\n        max_files_changed: 50\nhooks:\n  pre-commit:\n    - name: ok\n      run: echo ok\n"), 0600)
+	if err := os.WriteFile(filepath.Join(dir, "hooks.yaml"), []byte("policies:\n  type: raw\n  localPolicies:\n    - name: ok\n      rules:\n        max_files_changed: 50\nhooks:\n  pre-commit:\n    - name: ok\n      run: echo ok\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	allFiles = true
 	if err := runHook(runCmd, []string{"pre-commit"}); err != nil {
 		t.Errorf("expected passing runHook with policy: %v", err)
@@ -521,13 +559,23 @@ hooks:
 	allFiles = false
 
 	// setupBash/Zsh/Fish when files already contain hookrunner
-	_ = setupBash()
-	_ = setupZsh()
-	_ = setupFish()
-	_ = setupPowerShell()
+	if err := setupBash(); err != nil {
+		t.Fatal(err)
+	}
+	if err := setupZsh(); err != nil {
+		t.Fatal(err)
+	}
+	if err := setupFish(); err != nil {
+		t.Fatal(err)
+	}
+	if err := setupPowerShell(); err != nil {
+		t.Fatal(err)
+	}
 
 	// runHook with cleanRoom + assumeYes + policy failure (verifies defer cleanup still runs)
-	_ = os.WriteFile(filepath.Join(dir, "hooks.yaml"), []byte("policies:\n  type: raw\n  localPolicies:\n    - name: fail\n      rules:\n        max_files_changed: 0\n        required_files: [NONEXISTENT_REQ]\nhooks:\n  pre-commit:\n    - name: ok\n      run: echo ok\n"), 0600)
+	if err := os.WriteFile(filepath.Join(dir, "hooks.yaml"), []byte("policies:\n  type: raw\n  localPolicies:\n    - name: fail\n      rules:\n        max_files_changed: 0\n        required_files: [NONEXISTENT_REQ]\nhooks:\n  pre-commit:\n    - name: ok\n      run: echo ok\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	cleanRoom = true
 	assumeYes = true
 	allFiles = true

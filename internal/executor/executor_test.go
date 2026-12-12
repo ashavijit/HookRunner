@@ -428,7 +428,9 @@ func TestCheckPolicies_EnforceHooksAndLua(t *testing.T) {
 
 func TestRun_TimeoutFailureConditionsAndStageFixed(t *testing.T) {
 	dir := t.TempDir()
-	_ = os.WriteFile(filepath.Join(dir, "a.go"), []byte("package main\n"), 0600)
+	if err := os.WriteFile(filepath.Join(dir, "a.go"), []byte("package main\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 
 	cfg := &config.Config{
 		ExcludeTags: []string{"excluded"},

@@ -251,7 +251,7 @@ func TestFetcher_WithHTTPTest(t *testing.T) {
 			return
 		}
 		w.Header().Set("ETag", etag)
-		_, _ = w.Write([]byte("name: remote-sec\nversion: \"1.0\"\nrules:\n  max_files_changed: 10\n"))
+		_, _ = w.Write([]byte("name: remote-sec\nversion: \"1.0\"\nrules:\n  max_files_changed: 10\n")) //nolint:errcheck // test handler
 	}))
 	defer srv.Close()
 
@@ -342,7 +342,7 @@ func TestFetcher_WithHTTPTest(t *testing.T) {
 
 	// Oversized policy rejected
 	bigSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write(make([]byte, maxPolicySizeBytes+10))
+		_, _ = w.Write(make([]byte, maxPolicySizeBytes+10)) //nolint:errcheck // test handler
 	}))
 	defer bigSrv.Close()
 	f5 := NewFetcher(t.TempDir())
@@ -356,7 +356,7 @@ func TestFetcher_WithHTTPTest(t *testing.T) {
 
 	// Registry.Load & Refresh with live TLS server
 	regSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte("name: reg-pol\nversion: \"1.0\"\nrules:\n  max_files_changed: 7\n"))
+		_, _ = w.Write([]byte("name: reg-pol\nversion: \"1.0\"\nrules:\n  max_files_changed: 7\n")) //nolint:errcheck // test handler
 	}))
 	defer regSrv.Close()
 	reg2 := NewRegistry(t.TempDir(), t.TempDir())

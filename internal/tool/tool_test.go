@@ -245,7 +245,9 @@ func TestEnsureTool_DownloadTarGzAndZip(t *testing.T) {
 
 	// Corrupt tar.gz & zip + unreachable URL
 	corruptFile := filepath.Join(t.TempDir(), "corrupt")
-	_ = os.WriteFile(corruptFile, []byte("not an archive"), 0600)
+	if err := os.WriteFile(corruptFile, []byte("not an archive"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	if err := mgr.extractTarGz(corruptFile, t.TempDir(), "mytool"); err == nil {
 		t.Error("expected error for corrupt tar.gz")
 	}

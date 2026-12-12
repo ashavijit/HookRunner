@@ -410,7 +410,9 @@ func runHook(cmd *cobra.Command, args []string) error {
 	policyResult := exec.CheckPolicies(files, commitMsg)
 	if policyResult != nil && !policyResult.Passed {
 		if jsonOutput {
-			_ = executor.PrintResultsJSON(nil, policyResult)
+			if jsonErr := executor.PrintResultsJSON(nil, policyResult); jsonErr != nil {
+				return jsonErr
+			}
 		} else {
 			executor.PrintPolicyResult(policyResult, quiet)
 			fmt.Println()

@@ -24,7 +24,9 @@ func TestRun_Help(t *testing.T) {
 
 	// Trigger ExitError path in run()
 	dir := t.TempDir()
-	_ = os.WriteFile(dir+"/hooks.yaml", []byte("hooks:\n  pre-commit:\n    - tool: go\n"), 0600)
+	if err := os.WriteFile(dir+"/hooks.yaml", []byte("hooks:\n  pre-commit:\n    - tool: go\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	t.Chdir(dir)
 	os.Args = []string{"hookrunner", "validate"}
 	if code := run(); code != 1 {

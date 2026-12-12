@@ -347,7 +347,7 @@ func TestFetcher_WithHTTPTest(t *testing.T) {
 	defer bigSrv.Close()
 	f5 := NewFetcher(t.TempDir())
 	f5.client = bigSrv.Client()
-	if _, err := f5.LoadPolicy(bigSrv.URL + "/big.yaml"); err == nil {
+	if _, loadErr := f5.LoadPolicy(bigSrv.URL + "/big.yaml"); loadErr == nil {
 		t.Error("expected oversized policy error")
 	}
 	if FromConfigPolicies(nil) != nil {
@@ -362,26 +362,26 @@ func TestFetcher_WithHTTPTest(t *testing.T) {
 	reg2 := NewRegistry(t.TempDir(), t.TempDir())
 	reg2.fetcher.client = regSrv.Client()
 	uc := &UserConfig{Type: "raw", Policies: []PolicyRef{{URL: regSrv.URL + "/r.yaml"}}}
-	if m, err := reg2.Load(uc); err != nil || m.EffectiveRules.MaxFilesChanged != 7 {
-		t.Fatalf("Registry.Load remote failed: %v, %+v", err, m)
+	if m2, loadErr := reg2.Load(uc); loadErr != nil || m2.EffectiveRules.MaxFilesChanged != 7 {
+		t.Fatalf("Registry.Load remote failed: %v, %+v", loadErr, m2)
 	}
-	if err := reg2.Refresh(uc); err != nil {
-		t.Fatalf("Registry.Refresh remote failed: %v", err)
+	if refErr := reg2.Refresh(uc); refErr != nil {
+		t.Fatalf("Registry.Refresh remote failed: %v", refErr)
 	}
 
 	// Entropy scanning + SARIF output
 	entDir := t.TempDir()
 	// High-entropy 32-char token
-	if err := os.WriteFile(filepath.Join(entDir, "cfg.txt"), []byte("token=aB9xK2mP7qR4vZ8nL1wY6cF3jH5tD0sG"), 0600); err != nil {
-		t.Fatal(err)
+	if writeErr := os.WriteFile(filepath.Join(entDir, "cfg.txt"), []byte("token=aB9xK2mP7qR4vZ8nL1wY6cF3jH5tD0sG"), 0600); writeErr != nil {
+		t.Fatal(writeErr)
 	}
 	entRes := EvaluateInDir(&PolicyRules{EnableEntropyScan: true, EntropyThreshold: 4.0}, entDir, []string{"cfg.txt"}, "")
 	if entRes.Passed || len(entRes.Violations) == 0 || entRes.Violations[0].Rule != "high_entropy_secret" {
 		t.Fatalf("expected high_entropy_secret violation, got %+v", entRes)
 	}
-	sarif, err := entRes.ToSARIF()
-	if err != nil || !strings.Contains(string(sarif), "high_entropy_secret") {
-		t.Fatalf("ToSARIF failed: err=%v sarif=%s", err, string(sarif))
+	sarif, sarifErr := entRes.ToSARIF()
+	if sarifErr != nil || !strings.Contains(string(sarif), "high_entropy_secret") {
+		t.Fatalf("ToSARIF failed: err=%v sarif=%s", sarifErr, string(sarif))
 	}
 	if ShannonEntropy("") != 0 {
 		t.Error("expected 0 entropy for empty string")

@@ -192,7 +192,7 @@ func runWatch(cmd *cobra.Command, args []string) error {
 
 func snapshotModTimes(root string) map[string]time.Time {
 	m := make(map[string]time.Time)
-	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error { //nolint:errcheck // best-effort snapshot
 		if err != nil {
 			return nil
 		}

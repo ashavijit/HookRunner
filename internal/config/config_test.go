@@ -262,39 +262,39 @@ hooks:
 	}
 
 	// Invalid YAML and unsupported extension
-	if err := os.WriteFile(filepath.Join(dir, "bad.yaml"), []byte("hooks:\n  - [unclosed"), 0600); err != nil {
-		t.Fatal(err)
+	if wErr := os.WriteFile(filepath.Join(dir, "bad.yaml"), []byte("hooks:\n  - [unclosed"), 0600); wErr != nil {
+		t.Fatal(wErr)
 	}
-	if _, err := loadFile(filepath.Join(dir, "bad.yaml")); err == nil {
+	if _, loadErr := loadFile(filepath.Join(dir, "bad.yaml")); loadErr == nil {
 		t.Error("expected YAML error")
 	}
-	if err := os.WriteFile(filepath.Join(dir, "bad.json"), []byte("{bad"), 0600); err != nil {
-		t.Fatal(err)
+	if wErr := os.WriteFile(filepath.Join(dir, "bad.json"), []byte("{bad"), 0600); wErr != nil {
+		t.Fatal(wErr)
 	}
-	if _, err := loadFile(filepath.Join(dir, "bad.json")); err == nil {
+	if _, loadErr := loadFile(filepath.Join(dir, "bad.json")); loadErr == nil {
 		t.Error("expected JSON error")
 	}
-	if _, err := loadFile(filepath.Join(dir, "bad.txt")); err == nil {
+	if _, loadErr := loadFile(filepath.Join(dir, "bad.txt")); loadErr == nil {
 		t.Error("expected unsupported format error")
 	}
 
 	// Extends missing file & local invalid file warning
 	extErrDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(extErrDir, "hooks.yaml"), []byte("extends:\n  - missing.yaml\n"), 0600); err != nil {
-		t.Fatal(err)
+	if wErr := os.WriteFile(filepath.Join(extErrDir, "hooks.yaml"), []byte("extends:\n  - missing.yaml\n"), 0600); wErr != nil {
+		t.Fatal(wErr)
 	}
-	if _, _, err := Load(extErrDir); err == nil {
+	if _, _, loadErr := Load(extErrDir); loadErr == nil {
 		t.Error("expected error for missing extended config")
 	}
 	localWarnDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(localWarnDir, "hooks.yaml"), []byte("hooks:\n  pre-commit:\n    - name: a\n      run: echo a\n"), 0600); err != nil {
-		t.Fatal(err)
+	if wErr := os.WriteFile(filepath.Join(localWarnDir, "hooks.yaml"), []byte("hooks:\n  pre-commit:\n    - name: a\n      run: echo a\n"), 0600); wErr != nil {
+		t.Fatal(wErr)
 	}
-	if err := os.WriteFile(filepath.Join(localWarnDir, "hooks-local.yaml"), []byte("hooks:\n  - [bad"), 0600); err != nil {
-		t.Fatal(err)
+	if wErr := os.WriteFile(filepath.Join(localWarnDir, "hooks-local.yaml"), []byte("hooks:\n  - [bad"), 0600); wErr != nil {
+		t.Fatal(wErr)
 	}
-	if cfg2, _, err := Load(localWarnDir); err != nil || cfg2 == nil {
-		t.Errorf("expected Load to succeed with warning on bad local override: %v", err)
+	if cfg2, _, loadErr := Load(localWarnDir); loadErr != nil || cfg2 == nil {
+		t.Errorf("expected Load to succeed with warning on bad local override: %v", loadErr)
 	}
 
 	// Remote extends via loadRemoteConfig + cache fallback

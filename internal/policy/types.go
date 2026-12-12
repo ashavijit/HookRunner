@@ -49,6 +49,8 @@ type PolicyRules struct {
 	MaxFilesChanged      int                       `json:"max_files_changed" yaml:"max_files_changed"`
 	ForbidFileContent    []ForbiddenContentPattern `json:"forbid_file_content" yaml:"forbid_file_content"`
 	RegexBlock           []string                  `json:"regex_block" yaml:"regex_block"`
+	EnableEntropyScan    bool                      `json:"enable_entropy_scan" yaml:"enable_entropy_scan"`
+	EntropyThreshold     float64                   `json:"entropy_threshold" yaml:"entropy_threshold"`
 	ExcludeExtensions    []string                  `json:"exclude_extensions" yaml:"exclude_extensions"`
 	CommitMessage        *CommitMessageRule        `json:"commit_message" yaml:"commit_message"`
 	EnforceHooks         []string                  `json:"enforce_hooks" yaml:"enforce_hooks"`
@@ -87,6 +89,12 @@ func (r *PolicyRules) Merge(other PolicyRules) PolicyRules {
 	}
 	if other.MaxParallelHooks > 0 {
 		result.MaxParallelHooks = other.MaxParallelHooks
+	}
+	if other.EnableEntropyScan {
+		result.EnableEntropyScan = true
+	}
+	if other.EntropyThreshold > 0 {
+		result.EntropyThreshold = other.EntropyThreshold
 	}
 
 	result.ForbidDirectories = appendUnique(result.ForbidDirectories, other.ForbidDirectories)
@@ -184,6 +192,8 @@ func ConvertConfigRules(r config.PolicyRules) PolicyRules {
 		MaxFilesChanged:      r.MaxFilesChanged,
 		ForbidFileContent:    patterns,
 		RegexBlock:           r.RegexBlock,
+		EnableEntropyScan:    r.EnableEntropyScan,
+		EntropyThreshold:     r.EntropyThreshold,
 		ExcludeExtensions:    r.ExcludeExtensions,
 		CommitMessage:        cm,
 		EnforceHooks:         r.EnforceHooks,

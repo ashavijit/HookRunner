@@ -1,7 +1,9 @@
 package policy
 
 import (
+	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -144,7 +146,11 @@ func EvaluateInDir(rules *PolicyRules, workDir string, files []string, commitMsg
 		})
 	}
 
-	if len(contentPatterns) > 0 || len(secretPatterns) > 0 {
+	if len(contentPatterns) > 0 || len(secretPatterns) > 0 || rules.EnableEntropyScan {
+		threshold := rules.EntropyThreshold
+		if threshold <= 0 {
+			threshold = 4.5
+		}
 		for _, file := range files {
 			if isExcludedExtension(file, rules.ExcludeExtensions) {
 				continue
@@ -166,6 +172,14 @@ func EvaluateInDir(rules *PolicyRules, workDir string, files []string, commitMsg
 					result.Violations = append(result.Violations, Violation{
 						Rule:    "secret_detected",
 						Message: fmt.Sprintf("%s in %s - remove before committing", sp.desc, filepath.Base(file)),
+					})
+				}
+			}
+			if rules.EnableEntropyScan {
+				if tok := findHighEntropyToken(string(content), threshold); tok != "" {
+					result.Violations = append(result.Violations, Violation{
+						Rule:    "high_entropy_secret",
+						Message: fmt.Sprintf("high-entropy string detected in %s - verify no secret is committed", filepath.Base(file)),
 					})
 				}
 			}
@@ -235,4 +249,72 @@ func describeSecretPattern(pattern string) string {
 	}
 
 	return "Potential secret/credential detected"
+}
+
+var tokenRe = regexp.MustCompile(`[A-Za-z0-9+/=_-]{20,}`)
+
+// ShannonEntropy computes the Shannon entropy (bits per character) of s.
+func ShannonEntropy(s string) float64 {
+	if len(s) == 0 {
+		return 0
+	}
+	counts := make(map[rune]int)
+	for _, r := range s {
+		counts[r]++
+	}
+	var entropy float64
+	length := float64(len(s))
+	for _, c := range counts {
+		p := float64(c) / length
+		entropy -= p * math.Log2(p)
+	}
+	return entropy
+}
+
+func findHighEntropyToken(content string, threshold float64) string {
+	for _, tok := range tokenRe.FindAllString(content, -1) {
+		if ShannonEntropy(tok) >= threshold {
+			return tok
+		}
+	}
+	return ""
+}
+
+// ToSARIF serializes policy violations into SARIF v2.1.0 JSON format.
+func (r EvalResult) ToSARIF() ([]byte, error) {
+	type sarifMsg struct {
+		Text string `json:"text"`
+	}
+	type sarifResult struct {
+		RuleID  string   `json:"ruleId"`
+		Level   string   `json:"level"`
+		Message sarifMsg `json:"message"`
+	}
+	type sarifRun struct {
+		Tool struct {
+			Driver struct {
+				Name string `json:"name"`
+			} `json:"driver"`
+		} `json:"tool"`
+		Results []sarifResult `json:"results"`
+	}
+	doc := struct {
+		Schema  string     `json:"$schema"`
+		Version string     `json:"version"`
+		Runs    []sarifRun `json:"runs"`
+	}{
+		Schema:  "https://json.schemastore.org/sarif-2.1.0.json",
+		Version: "2.1.0",
+		Runs:    make([]sarifRun, 1),
+	}
+	doc.Runs[0].Tool.Driver.Name = "HookRunner"
+	doc.Runs[0].Results = make([]sarifResult, 0, len(r.Violations))
+	for _, v := range r.Violations {
+		doc.Runs[0].Results = append(doc.Runs[0].Results, sarifResult{
+			RuleID:  v.Rule,
+			Level:   "error",
+			Message: sarifMsg{Text: v.Message},
+		})
+	}
+	return json.MarshalIndent(doc, "", "  ")
 }

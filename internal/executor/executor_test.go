@@ -585,4 +585,30 @@ func TestRun_TimeoutFailureConditionsAndStageFixed(t *testing.T) {
 	if len(failCmdRes) != 2 {
 		t.Fatalf("expected 2 results, got %d", len(failCmdRes))
 	}
+
+	// Workspace skipping & ConfirmStage prompt
+	wsDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(wsDir, "svc/a"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "go.work"), []byte("use ./svc/a\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	wsExec := New(&config.Config{
+		Hooks: map[string][]config.Hook{
+			"pre-commit": {
+				{Name: "ws-skip", Run: "echo ok", Workspace: true},
+				{Name: "prompt-stage", Run: "echo ok", StageFixed: true, StageFixedMode: "prompt"},
+			},
+		},
+	}, tool.NewManager(t.TempDir()), wsDir)
+	wsExec.SetOptions(Options{
+		Fix:          true,
+		FailFast:     false,
+		ConfirmStage: func(files []string) bool { return false },
+	})
+	wsRes := wsExec.Run("pre-commit", []string{"README.md"}, false)
+	if len(wsRes) != 2 || !wsRes[1].Skipped {
+		t.Errorf("expected ws-skip to be skipped, got %+v", wsRes)
+	}
 }

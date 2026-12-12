@@ -22,6 +22,7 @@ import (
 	luapkg "github.com/ashavijit/hookrunner/internal/lua"
 	"github.com/ashavijit/hookrunner/internal/policy"
 	"github.com/ashavijit/hookrunner/internal/tool"
+	"github.com/ashavijit/hookrunner/internal/workspace"
 	"github.com/fatih/color"
 )
 
@@ -36,20 +37,21 @@ type Result struct {
 }
 
 type Options struct {
-	Verbose    bool
-	Quiet      bool
-	Fix        bool
-	FailFast   bool
-	DryRun     bool
-	JSONOutput bool
-	NoColor    bool
-	UseCache   bool
-	Force      bool
-	SkipHooks  []string
-	OnlyHooks  []string
-	HookArgs   []string
-	Stdin      io.Reader
-	CommitMsg  string
+	Verbose      bool
+	Quiet        bool
+	Fix          bool
+	FailFast     bool
+	DryRun       bool
+	JSONOutput   bool
+	NoColor      bool
+	UseCache     bool
+	Force        bool
+	SkipHooks    []string
+	OnlyHooks    []string
+	HookArgs     []string
+	Stdin        io.Reader
+	ConfirmStage func(files []string) bool
+	CommitMsg    string
 }
 
 type Executor struct {
@@ -145,13 +147,19 @@ func (e *Executor) Run(hookType string, files []string, allFiles bool) []Result 
 			}
 		}
 		if len(filesToStage) > 0 {
-			if stageErr := git.StageFiles(e.workDir, filesToStage); stageErr != nil {
-				results = append(results, Result{
-					Name:    "stage_fixed",
-					Success: false,
-					Error:   stageErr,
-				})
-				failed = true
+			shouldStage := true
+			if e.opts.ConfirmStage != nil {
+				shouldStage = e.opts.ConfirmStage(filesToStage)
+			}
+			if shouldStage {
+				if stageErr := git.StageFiles(e.workDir, filesToStage); stageErr != nil {
+					results = append(results, Result{
+						Name:    "stage_fixed",
+						Success: false,
+						Error:   stageErr,
+					})
+					failed = true
+				}
 			}
 		}
 	}
@@ -479,6 +487,16 @@ func (e *Executor) runHook(hook config.Hook, files []string, allFiles bool) Resu
 	}
 
 	matchedFiles := repoMatchedFiles
+	if hook.Workspace && hook.Root == "" && !allFiles {
+		affected := workspace.AffectedPackages(e.workDir, repoMatchedFiles)
+		if len(affected) == 0 && len(workspace.DetectPackages(e.workDir)) > 0 {
+			result.Skipped = true
+			result.Success = true
+			result.Duration = time.Since(start)
+			result.Output = "skipped (no affected workspace packages)"
+			return result
+		}
+	}
 	if hook.Root != "" {
 		matchedFiles = rebaseFilesToRoot(repoMatchedFiles, hook.Root)
 		if !allFiles && len(matchedFiles) == 0 {
@@ -620,8 +638,10 @@ func (e *Executor) runHook(hook config.Hook, files []string, allFiles bool) Resu
 		}
 	}
 
-	if e.opts.Fix && hook.StageFixed && len(repoMatchedFiles) > 0 {
-		result.stageFiles = repoMatchedFiles
+	if e.opts.Fix && (hook.StageFixed || hook.StageFixedMode != "") && len(repoMatchedFiles) > 0 {
+		if hook.StageFixedMode != "prompt" || e.opts.ConfirmStage != nil {
+			result.stageFiles = repoMatchedFiles
+		}
 	}
 
 	result.Success = true

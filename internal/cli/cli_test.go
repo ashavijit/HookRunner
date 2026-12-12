@@ -4,7 +4,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestRootCmd(t *testing.T) {
@@ -585,4 +587,128 @@ hooks:
 	cleanRoom = false
 	assumeYes = false
 	allFiles = false
+
+	// sync, bench, watch, ci init (github + gitlab), ticket-msg, doctor --fix, --format sarif
+	if err := os.WriteFile(filepath.Join(dir, "hooks.yaml"), []byte("tools:\n  go:\n    version: \"1.21\"\npolicies:\n  type: raw\n  localPolicies:\n    - name: ok\n      rules:\n        required_files: [NONEXISTENT_REQ]\nhooks:\n  pre-commit:\n    - name: ok\n      run: echo ok\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ciProvider = "github"
+	if err := runCIInit(ciInitCmd, nil); err != nil {
+		t.Fatalf("runCIInit github failed: %v", err)
+	}
+	ciProvider = "gitlab"
+	if err := runCIInit(ciInitCmd, nil); err != nil {
+		t.Fatalf("runCIInit gitlab failed: %v", err)
+	}
+	ciProvider = "bad"
+	if err := runCIInit(ciInitCmd, nil); err == nil {
+		t.Error("expected error for invalid CI provider")
+	}
+	ciProvider = "github"
+
+	if err := runBench(benchCmd, nil); err != nil {
+		t.Fatalf("runBench failed: %v", err)
+	}
+
+	doctorFix = true
+	if err := runDoctor(doctorCmd, nil); err != nil {
+		t.Fatalf("runDoctor --fix failed: %v", err)
+	}
+	doctorFix = false
+
+	watchInterval = 1 * time.Millisecond
+	watchMaxRuns = 1
+	if err := runWatch(watchCmd, nil); err != nil {
+		t.Fatalf("runWatch failed: %v", err)
+	}
+	watchMaxRuns = 0
+
+	// ticket-msg on branch feat/PROJ-42-test
+	if out, brErr := exec.Command("git", "checkout", "-b", "feat/PROJ-42-test").CombinedOutput(); brErr != nil {
+		t.Fatalf("git checkout failed: %v\n%s", brErr, string(out))
+	}
+	tMsg := filepath.Join(dir, "T_MSG")
+	if err := os.WriteFile(tMsg, []byte("add login"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runTicketMsg(ticketMsgCmd, []string{tMsg}); err != nil {
+		t.Fatalf("runTicketMsg failed: %v", err)
+	}
+	if got, readErr := os.ReadFile(tMsg); readErr != nil || !strings.HasPrefix(string(got), "[PROJ-42]") {
+		t.Errorf("expected [PROJ-42] prefix, got %q (%v)", string(got), readErr)
+	}
+
+	// --format sarif on policy failure
+	outputFormat = "sarif"
+	allFiles = true
+	if err := runHook(runCmd, []string{"pre-commit"}); err == nil {
+		t.Error("expected SARIF policy failure")
+	}
+	outputFormat = "text"
+	allFiles = false
+
+	// sync with no tools
+	if err := os.WriteFile(filepath.Join(dir, "hooks.yaml"), []byte("hooks:\n  pre-commit:\n    - name: ok\n      run: echo ok\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// sync with failing tool & runBench empty & ticket-msg edge cases
+	if err := os.WriteFile(filepath.Join(dir, "hooks.yaml"), []byte("tools:\n  badtool:\n    version: \"1.0\"\n    install:\n      linux: http://127.0.0.1:1/x.tar.gz\n      darwin: http://127.0.0.1:1/x.tar.gz\n      windows: http://127.0.0.1:1/x.tar.gz\nhooks:\n  pre-commit:\n    - name: ok\n      run: echo ok\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runSync(syncCmd, nil); err == nil {
+		t.Error("expected runSync error for unreachable tool URL")
+	}
+
+	// runTicketMsg when ticket already present & missing file
+	if err := runTicketMsg(ticketMsgCmd, []string{tMsg}); err != nil {
+		t.Errorf("runTicketMsg idempotent check failed: %v", err)
+	}
+	if err := runTicketMsg(ticketMsgCmd, []string{filepath.Join(dir, "missing-msg")}); err == nil {
+		t.Error("expected error for missing ticket-msg file")
+	}
+
+	// runBench & runWatch & runCIInit in empty dir
+	emptyBenchDir := t.TempDir()
+	t.Chdir(emptyBenchDir)
+	if err := runBench(benchCmd, nil); err != nil {
+		t.Errorf("runBench empty dir failed: %v", err)
+	}
+	if err := runCIInit(ciInitCmd, nil); err == nil {
+		t.Error("expected runCIInit error without hooks.yaml")
+	}
+	if err := runWatch(watchCmd, nil); err == nil {
+		t.Error("expected runWatch error without hooks.yaml")
+	}
+	if err := runSync(syncCmd, nil); err == nil {
+		t.Error("expected runSync error without hooks.yaml")
+	}
+
+	// install --prepare & watch detecting modified file
+	t.Chdir(dir)
+	if err := os.WriteFile(filepath.Join(dir, "hooks.yaml"), []byte("hooks:\n  pre-commit:\n    - name: ok\n      run: echo ok\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	installPrep = true
+	if err := runInstall(installCmd, nil); err != nil {
+		t.Fatalf("runInstall --prepare failed: %v", err)
+	}
+	installPrep = false
+
+	doctorFix = true
+	if err := runDoctor(doctorCmd, nil); err != nil {
+		t.Fatalf("runDoctor --fix failed: %v", err)
+	}
+	doctorFix = false
+
+	// runWatch detecting a modified file
+	watchInterval = 15 * time.Millisecond
+	watchMaxRuns = 3
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		_ = os.WriteFile(filepath.Join(dir, "watched.txt"), []byte("changed"), 0600) //nolint:errcheck // async watch trigger
+	}()
+	if err := runWatch(watchCmd, nil); err != nil {
+		t.Fatalf("runWatch change trigger failed: %v", err)
+	}
+	watchMaxRuns = 0
 }

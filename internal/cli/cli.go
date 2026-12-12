@@ -16,6 +16,7 @@ import (
 	"github.com/ashavijit/hookrunner/internal/dag"
 	"github.com/ashavijit/hookrunner/internal/executor"
 	"github.com/ashavijit/hookrunner/internal/git"
+	"github.com/ashavijit/hookrunner/internal/metrics"
 	"github.com/ashavijit/hookrunner/internal/migrate"
 	"github.com/ashavijit/hookrunner/internal/policy"
 	"github.com/ashavijit/hookrunner/internal/presets"
@@ -241,6 +242,8 @@ func runInstall(cmd *cobra.Command, args []string) error {
 
 	if installed == 0 {
 		fmt.Println("No hooks to install")
+	} else if installPrep {
+		return runSync(cmd, nil)
 	}
 
 	return nil
@@ -389,6 +392,10 @@ func runHook(cmd *cobra.Command, args []string) error {
 		}
 	}
 
+	if jsonOutput && outputFormat == "text" {
+		outputFormat = "json"
+	}
+
 	skipList := append(executor.ParseSkipEnv(), skipFlags...)
 	opts := executor.Options{
 		Verbose:    verbose,
@@ -396,24 +403,37 @@ func runHook(cmd *cobra.Command, args []string) error {
 		Fix:        fix,
 		FailFast:   !noFailFast,
 		DryRun:     dryRun,
-		JSONOutput: jsonOutput,
+		JSONOutput: outputFormat == "json" || outputFormat == "sarif",
 		NoColor:    noColor,
 		UseCache:   useCache,
 		Force:      forceRun,
 		SkipHooks:  skipList,
 		OnlyHooks:  onlyFlags,
 		HookArgs:   hookArgs,
-		CommitMsg:  commitMsg,
+		ConfirmStage: func(staged []string) bool {
+			if assumeYes {
+				return true
+			}
+			return promptConfirm(fmt.Sprintf("Stage %d modified file(s)?", len(staged)))
+		},
+		CommitMsg: commitMsg,
 	}
 	exec.SetOptions(opts)
 
 	policyResult := exec.CheckPolicies(files, commitMsg)
 	if policyResult != nil && !policyResult.Passed {
-		if jsonOutput {
+		switch outputFormat {
+		case "sarif":
+			sarifData, sarifErr := policyResult.ToSARIF()
+			if sarifErr != nil {
+				return sarifErr
+			}
+			fmt.Println(string(sarifData))
+		case "json":
 			if jsonErr := executor.PrintResultsJSON(nil, policyResult); jsonErr != nil {
 				return jsonErr
 			}
-		} else {
+		default:
 			executor.PrintPolicyResult(policyResult, quiet)
 			fmt.Println()
 		}
@@ -421,11 +441,34 @@ func runHook(cmd *cobra.Command, args []string) error {
 	}
 
 	results := exec.Run(hookType, files, allFiles)
-	if jsonOutput {
+	if !dryRun && len(results) > 0 {
+		samples := make(map[string]metrics.HookSample, len(results))
+		now := time.Now()
+		for _, r := range results {
+			if !r.Skipped {
+				samples[r.Name] = metrics.HookSample{
+					DurationMs: r.Duration.Milliseconds(),
+					Success:    r.Success,
+					Timestamp:  now,
+				}
+			}
+		}
+		_ = metrics.Record(workDir, samples) //nolint:errcheck // best-effort metrics
+	}
+	switch outputFormat {
+	case "sarif":
+		if policyResult != nil {
+			sarifData, sarifErr := policyResult.ToSARIF()
+			if sarifErr != nil {
+				return sarifErr
+			}
+			fmt.Println(string(sarifData))
+		}
+	case "json":
 		if err := executor.PrintResultsJSON(results, policyResult); err != nil {
 			return err
 		}
-	} else {
+	default:
 		executor.PrintResults(results, verbose, quiet)
 		if policyResult != nil && !quiet {
 			executor.PrintPolicyResult(policyResult, quiet)
@@ -561,6 +604,10 @@ func runDoctor(cmd *cobra.Command, args []string) error {
 
 	fmt.Printf("\nVersion: %s\n", version.String())
 	fmt.Printf("Supported: %s\n", strings.Join(presets.AvailableLanguages(), ", "))
+
+	if doctorFix {
+		repairDoctorIssues(workDir)
+	}
 
 	return nil
 }

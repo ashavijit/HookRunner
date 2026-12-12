@@ -368,4 +368,22 @@ func TestFetcher_WithHTTPTest(t *testing.T) {
 	if err := reg2.Refresh(uc); err != nil {
 		t.Fatalf("Registry.Refresh remote failed: %v", err)
 	}
+
+	// Entropy scanning + SARIF output
+	entDir := t.TempDir()
+	// High-entropy 32-char token
+	if err := os.WriteFile(filepath.Join(entDir, "cfg.txt"), []byte("token=aB9xK2mP7qR4vZ8nL1wY6cF3jH5tD0sG"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	entRes := EvaluateInDir(&PolicyRules{EnableEntropyScan: true, EntropyThreshold: 4.0}, entDir, []string{"cfg.txt"}, "")
+	if entRes.Passed || len(entRes.Violations) == 0 || entRes.Violations[0].Rule != "high_entropy_secret" {
+		t.Fatalf("expected high_entropy_secret violation, got %+v", entRes)
+	}
+	sarif, err := entRes.ToSARIF()
+	if err != nil || !strings.Contains(string(sarif), "high_entropy_secret") {
+		t.Fatalf("ToSARIF failed: err=%v sarif=%s", err, string(sarif))
+	}
+	if ShannonEntropy("") != 0 {
+		t.Error("expected 0 entropy for empty string")
+	}
 }

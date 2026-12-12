@@ -1,10 +1,16 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -16,30 +22,32 @@ type Tool struct {
 }
 
 type Hook struct {
-	Name        string            `yaml:"name" json:"name"`
-	Tool        string            `yaml:"tool" json:"tool"`
-	Run         string            `yaml:"run" json:"run"`
-	Script      string            `yaml:"script" json:"script"`
-	Runner      string            `yaml:"runner" json:"runner"`
-	Args        []string          `yaml:"args" json:"args"`
-	FixArgs     []string          `yaml:"fix_args" json:"fix_args"`
-	Files       string            `yaml:"files" json:"files"`
-	FilesCmd    string            `yaml:"files_cmd" json:"files_cmd"`
-	Glob        string            `yaml:"glob" json:"glob"`
-	Exclude     string            `yaml:"exclude" json:"exclude"`
-	Root        string            `yaml:"root" json:"root"`
-	Timeout     string            `yaml:"timeout" json:"timeout"`
-	After       string            `yaml:"after" json:"after"`
-	DependsOn   []string          `yaml:"depends_on" json:"depends_on"`
-	Skip        string            `yaml:"skip" json:"skip"`
-	Only        string            `yaml:"only" json:"only"`
-	Tags        []string          `yaml:"tags" json:"tags"`
-	Env         map[string]string `yaml:"env" json:"env"`
-	PassEnv     []string          `yaml:"pass_env" json:"pass_env"`
-	FailFast    bool              `yaml:"fail_fast" json:"fail_fast"`
-	Interactive bool              `yaml:"interactive" json:"interactive"`
-	StageFixed  bool              `yaml:"stage_fixed" json:"stage_fixed"`
-	Piped       bool              `yaml:"piped" json:"piped"`
+	Name           string            `yaml:"name" json:"name"`
+	Tool           string            `yaml:"tool" json:"tool"`
+	Run            string            `yaml:"run" json:"run"`
+	Script         string            `yaml:"script" json:"script"`
+	Runner         string            `yaml:"runner" json:"runner"`
+	Args           []string          `yaml:"args" json:"args"`
+	FixArgs        []string          `yaml:"fix_args" json:"fix_args"`
+	Files          string            `yaml:"files" json:"files"`
+	FilesCmd       string            `yaml:"files_cmd" json:"files_cmd"`
+	Glob           string            `yaml:"glob" json:"glob"`
+	Exclude        string            `yaml:"exclude" json:"exclude"`
+	Root           string            `yaml:"root" json:"root"`
+	Timeout        string            `yaml:"timeout" json:"timeout"`
+	After          string            `yaml:"after" json:"after"`
+	DependsOn      []string          `yaml:"depends_on" json:"depends_on"`
+	Skip           string            `yaml:"skip" json:"skip"`
+	Only           string            `yaml:"only" json:"only"`
+	Tags           []string          `yaml:"tags" json:"tags"`
+	Env            map[string]string `yaml:"env" json:"env"`
+	PassEnv        []string          `yaml:"pass_env" json:"pass_env"`
+	FailFast       bool              `yaml:"fail_fast" json:"fail_fast"`
+	Interactive    bool              `yaml:"interactive" json:"interactive"`
+	StageFixed     bool              `yaml:"stage_fixed" json:"stage_fixed"`
+	StageFixedMode string            `yaml:"stage_fixed_mode" json:"stage_fixed_mode"`
+	Workspace      bool              `yaml:"workspace" json:"workspace"`
+	Piped          bool              `yaml:"piped" json:"piped"`
 }
 
 type PolicyRef struct {
@@ -65,6 +73,8 @@ type PolicyRules struct {
 	MaxFilesChanged      int                       `yaml:"max_files_changed" json:"max_files_changed"`
 	ForbidFileContent    []ForbiddenContentPattern `yaml:"forbid_file_content" json:"forbid_file_content"`
 	RegexBlock           []string                  `yaml:"regex_block" json:"regex_block"`
+	EnableEntropyScan    bool                      `yaml:"enable_entropy_scan" json:"enable_entropy_scan"`
+	EntropyThreshold     float64                   `yaml:"entropy_threshold" json:"entropy_threshold"`
 	ExcludeExtensions    []string                  `yaml:"exclude_extensions" json:"exclude_extensions"`
 	CommitMessage        *CommitMessageRule        `yaml:"commit_message" json:"commit_message"`
 	EnforceHooks         []string                  `yaml:"enforce_hooks" json:"enforce_hooks"`
@@ -123,17 +133,67 @@ func resolveExtends(cfg *Config, dir string) (*Config, error) {
 	}
 	merged := &Config{}
 	for _, ext := range cfg.Extends {
-		extPath := ext
-		if !filepath.IsAbs(extPath) {
-			extPath = filepath.Join(dir, ext)
+		var extCfg *Config
+		var err error
+		if strings.HasPrefix(ext, "https://") {
+			extCfg, err = loadRemoteConfig(ext, dir)
+		} else {
+			extPath := ext
+			if !filepath.IsAbs(extPath) {
+				extPath = filepath.Join(dir, ext)
+			}
+			extCfg, err = loadFile(extPath)
 		}
-		extCfg, err := loadFile(extPath)
 		if err != nil {
 			return nil, fmt.Errorf("failed to load extended config %s: %w", ext, err)
 		}
 		merged = mergeConfigs(merged, extCfg)
 	}
 	return mergeConfigs(merged, cfg), nil
+}
+
+func loadRemoteConfig(rawURL, dir string) (*Config, error) {
+	const maxRemoteCfgBytes = 5 * 1024 * 1024
+	sum := sha256.Sum256([]byte(rawURL))
+	cachePath := filepath.Join(dir, ".hooks", "cache", "extends", hex.EncodeToString(sum[:])+".yaml")
+
+	client := &http.Client{Timeout: 30 * time.Second}
+	//nolint:gosec // G107: URL is from trusted extends config
+	resp, err := client.Get(rawURL)
+	if err != nil {
+		if _, statErr := os.Stat(cachePath); statErr == nil {
+			return loadFile(cachePath)
+		}
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		if _, statErr := os.Stat(cachePath); statErr == nil {
+			return loadFile(cachePath)
+		}
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxRemoteCfgBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxRemoteCfgBytes {
+		return nil, fmt.Errorf("remote config exceeds %d bytes", maxRemoteCfgBytes)
+	}
+
+	var cfg Config
+	if yamlErr := yaml.Unmarshal(data, &cfg); yamlErr != nil {
+		if jsonErr := json.Unmarshal(data, &cfg); jsonErr != nil {
+			return nil, fmt.Errorf("invalid remote config format: %w", yamlErr)
+		}
+	}
+
+	if mkErr := os.MkdirAll(filepath.Dir(cachePath), 0755); mkErr == nil {
+		_ = os.WriteFile(cachePath, data, 0600) //nolint:errcheck // best-effort cache
+	}
+	return &cfg, nil
 }
 
 func mergeLocalConfig(cfg *Config, dir string) *Config {

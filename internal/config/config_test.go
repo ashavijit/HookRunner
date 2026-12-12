@@ -1,6 +1,8 @@
 package config
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -293,5 +295,36 @@ hooks:
 	}
 	if cfg2, _, err := Load(localWarnDir); err != nil || cfg2 == nil {
 		t.Errorf("expected Load to succeed with warning on bad local override: %v", err)
+	}
+
+	// Remote extends via loadRemoteConfig + cache fallback
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("hooks:\n  pre-commit:\n    - name: rem\n      run: echo rem\n")) //nolint:errcheck // test handler
+	}))
+	defer srv.Close()
+	remDir := t.TempDir()
+	remCfg, err := loadRemoteConfig(srv.URL+"/base.yaml", remDir)
+	if err != nil || len(remCfg.GetHooks("pre-commit")) != 1 {
+		t.Fatalf("loadRemoteConfig failed: %v, %+v", err, remCfg)
+	}
+	srv.Close()
+	// Fallback to disk cache when server is closed
+	if cachedCfg, cacheErr := loadRemoteConfig(srv.URL+"/base.yaml", remDir); cacheErr != nil || len(cachedCfg.GetHooks("pre-commit")) != 1 {
+		t.Fatalf("loadRemoteConfig cache fallback failed: %v, %+v", cacheErr, cachedCfg)
+	}
+	// JSON remote config + HTTP 404 without cache
+	jsonSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/404" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte(`{"hooks":{"pre-commit":[{"name":"j","run":"echo j"}]}}`)) //nolint:errcheck // test handler
+	}))
+	defer jsonSrv.Close()
+	if jCfg, jErr := loadRemoteConfig(jsonSrv.URL+"/j.json", remDir); jErr != nil || len(jCfg.GetHooks("pre-commit")) != 1 {
+		t.Fatalf("loadRemoteConfig JSON failed: %v, %+v", jErr, jCfg)
+	}
+	if _, notFoundErr := loadRemoteConfig(jsonSrv.URL+"/404", remDir); notFoundErr == nil {
+		t.Error("expected 404 error for uncached remote config")
 	}
 }

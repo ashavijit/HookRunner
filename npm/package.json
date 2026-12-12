@@ -1,0 +1,13 @@
+{
+  "name": "hookrunner-cli",
+  "version": "0.57.0",
+  "description": "Cross-platform pre-commit hook system with DAG execution and policy enforcement",
+  "bin": {
+    "hookrunner": "bin/hookrunner.js"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ashavijit/HookRunner"
+  }
+}

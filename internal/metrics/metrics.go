@@ -66,8 +66,8 @@ func Record(workDir string, samples map[string]HookSample) error {
 		s.Hooks[name] = list
 	}
 	p := metricsPath(workDir)
-	if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
-		return err
+	if mkErr := os.MkdirAll(filepath.Dir(p), 0755); mkErr != nil {
+		return mkErr
 	}
 	data, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {

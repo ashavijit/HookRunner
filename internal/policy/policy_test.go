@@ -285,19 +285,19 @@ func TestFetcher_WithHTTPTest(t *testing.T) {
 	// Network error falls back to stale disk cache
 	srv.Close()
 	f3 := NewFetcher(filepath.Dir(f.cache.dir))
-	if pol3, err := f3.LoadPolicy(srv.URL + "/p.yaml"); err != nil || pol3.Name != "remote-sec" {
-		t.Fatalf("expected stale disk fallback, got err=%v pol=%+v", err, pol3)
+	if pol3, loadErr := f3.LoadPolicy(srv.URL + "/p.yaml"); loadErr != nil || pol3.Name != "remote-sec" {
+		t.Fatalf("expected stale disk fallback, got err=%v pol=%+v", loadErr, pol3)
 	}
 
 	// ValidatePolicy edge cases & Merge coverage
 	pID := &RemotePolicy{ID: "my-id", Version: "1.2.3"}
-	if err := ValidatePolicy(pID); err != nil || pID.Name != "my-id" {
-		t.Errorf("expected ID fallback, got err=%v name=%s", err, pID.Name)
+	if valErr := ValidatePolicy(pID); valErr != nil || pID.Name != "my-id" {
+		t.Errorf("expected ID fallback, got err=%v name=%s", valErr, pID.Name)
 	}
-	if err := ValidatePolicy(&RemotePolicy{Name: "x", Version: "bad-ver"}); err == nil {
+	if valErr := ValidatePolicy(&RemotePolicy{Name: "x", Version: "bad-ver"}); valErr == nil {
 		t.Error("expected invalid semver error")
 	}
-	if err := ValidateLocalPolicy(&LocalPolicy{}); err == nil {
+	if valErr := ValidateLocalPolicy(&LocalPolicy{}); valErr == nil {
 		t.Error("expected missing name error")
 	}
 
@@ -311,17 +311,17 @@ func TestFetcher_WithHTTPTest(t *testing.T) {
 	}
 
 	// JSON & invalid remote policy parsing, Registry nil/error, fallback secret desc
-	if p, err := ParseRemotePolicy([]byte(`{"name":"j"}`)); err != nil || p.Name != "j" {
-		t.Errorf("JSON ParseRemotePolicy failed: %v, %+v", err, p)
+	if p, parseErr := ParseRemotePolicy([]byte(`{"name":"j"}`)); parseErr != nil || p.Name != "j" {
+		t.Errorf("JSON ParseRemotePolicy failed: %v, %+v", parseErr, p)
 	}
-	if _, err := ParseRemotePolicy([]byte(`{invalid`)); err == nil {
+	if _, parseErr := ParseRemotePolicy([]byte(`{invalid`)); parseErr == nil {
 		t.Error("expected invalid policy format error")
 	}
 	reg := NewRegistry(t.TempDir(), t.TempDir())
-	if m, err := reg.Load(nil); err != nil || m != nil {
-		t.Errorf("expected nil for nil config: %v, %+v", err, m)
+	if merged, loadErr := reg.Load(nil); loadErr != nil || merged != nil {
+		t.Errorf("expected nil for nil config: %v, %+v", loadErr, merged)
 	}
-	if _, err := reg.Load(&UserConfig{Policies: []PolicyRef{{URL: "http://bad"}}}); err == nil {
+	if _, loadErr := reg.Load(&UserConfig{Policies: []PolicyRef{{URL: "http://bad"}}}); loadErr == nil {
 		t.Error("expected error for http policy URL")
 	}
 	if got := describeSecretPattern("custom-pattern"); got != "Potential secret/credential detected" {
@@ -333,11 +333,11 @@ func TestFetcher_WithHTTPTest(t *testing.T) {
 		t.Errorf("expected 'p', got %s", got)
 	}
 	f4 := NewFetcher(t.TempDir())
-	if ok, err := f4.checkNotModified("https://example.com", ""); err != nil || ok {
-		t.Errorf("expected false, nil for empty etag: ok=%v err=%v", ok, err)
+	if ok, modErr := f4.checkNotModified("https://example.com", ""); modErr != nil || ok {
+		t.Errorf("expected false, nil for empty etag: ok=%v err=%v", ok, modErr)
 	}
-	if err := f4.ClearCache(); err != nil {
-		t.Errorf("ClearCache failed: %v", err)
+	if clrErr := f4.ClearCache(); clrErr != nil {
+		t.Errorf("ClearCache failed: %v", clrErr)
 	}
 
 	// Oversized policy rejected

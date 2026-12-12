@@ -176,12 +176,12 @@ func StashUnstaged() (bool, error) {
 	if !HasUnstagedChanges() {
 		return false, nil
 	}
-	beforeOut, _ := exec.Command("git", "rev-parse", "--verify", "-q", "refs/stash").Output()
+	beforeOut, _ := exec.Command("git", "rev-parse", "--verify", "-q", "refs/stash").Output() //nolint:errcheck // optional stash check
 	cmd := exec.Command("git", "stash", "push", "--keep-index", "--include-untracked", "-m", "hookrunner-autostash")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return false, fmt.Errorf("failed to stash unstaged changes: %w\n%s", err, string(out))
 	}
-	afterOut, _ := exec.Command("git", "rev-parse", "--verify", "-q", "refs/stash").Output()
+	afterOut, _ := exec.Command("git", "rev-parse", "--verify", "-q", "refs/stash").Output() //nolint:errcheck // optional stash check
 	return strings.TrimSpace(string(beforeOut)) != strings.TrimSpace(string(afterOut)) || len(afterOut) > 0 && len(beforeOut) == 0, nil
 }
 
@@ -210,6 +210,7 @@ func InstallHook(hookType string, binaryPath string) error {
 	if existing, err := os.ReadFile(hookPath); err == nil {
 		if !strings.Contains(string(existing), hookMarker) {
 			backupPath := hookPath + ".hookrunner-backup"
+			//nolint:gosec // G306: preserve executable hook permissions
 			if err := os.WriteFile(backupPath, existing, 0755); err != nil {
 				return fmt.Errorf("failed to backup existing hook: %w", err)
 			}

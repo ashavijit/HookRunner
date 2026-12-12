@@ -84,7 +84,9 @@ func FromLefthook(data []byte) (*config.Config, error) {
 			continue
 		}
 		if key == "extends" {
-			_ = node.Decode(&cfg.Extends)
+			if err := node.Decode(&cfg.Extends); err != nil {
+				return nil, fmt.Errorf("invalid extends in lefthook YAML: %w", err)
+			}
 			continue
 		}
 		var lh lefthookHook

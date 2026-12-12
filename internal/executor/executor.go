@@ -735,7 +735,7 @@ func expandPlaceholdersInArgs(args, matchedFiles, allFiles, hookArgs []string) [
 }
 
 func (e *Executor) buildEnv(hook config.Hook) []string {
-	var env []string
+	env := make([]string, 0, len(hook.Env))
 	if len(hook.PassEnv) > 0 {
 		allowed := map[string]bool{
 			"PATH": true, "HOME": true, "USER": true,

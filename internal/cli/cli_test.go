@@ -100,14 +100,7 @@ func TestExecute(t *testing.T) {
 func setupCLITestRepo(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
-	origDir, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chdir(origDir) })
-	if err := os.Chdir(dir); err != nil {
-		t.Fatal(err)
-	}
+	t.Chdir(dir)
 	for _, args := range [][]string{
 		{"init"},
 		{"config", "user.email", "test@example.com"},
@@ -199,7 +192,7 @@ func TestCLI_WorkflowEndToEnd(t *testing.T) {
 
 	// migrate in a fresh dir with lefthook.yml
 	migDir := t.TempDir()
-	_ = os.Chdir(migDir)
+	t.Chdir(migDir)
 	if err := os.WriteFile(filepath.Join(migDir, "lefthook.yml"), []byte("pre-commit:\n  commands:\n    echo:\n      run: echo hi\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -209,7 +202,7 @@ func TestCLI_WorkflowEndToEnd(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(migDir, "hooks.yaml")); err != nil {
 		t.Fatalf("expected migrated hooks.yaml: %v", err)
 	}
-	_ = os.Chdir(dir)
+	t.Chdir(dir)
 }
 
 func TestCLI_EdgeCasesAndCompletion(t *testing.T) {
@@ -320,9 +313,9 @@ hooks:
 
 	// Non-git / no-config paths for doctor, validate, init unknown lang, migrate error
 	emptyDir := t.TempDir()
-	_ = os.Chdir(emptyDir)
-	_ = runDoctor(doctorCmd, nil)
-	_ = runValidate(validateCmd, nil)
+	t.Chdir(emptyDir)
+	_ = runDoctor(doctorCmd, nil)     //nolint:errcheck // best-effort diagnostic in non-git dir
+	_ = runValidate(validateCmd, nil) //nolint:errcheck // expected diagnostic output
 	language = "unknownlang"
 	if err := runInit(initCmd, nil); err == nil {
 		t.Error("expected error for unknown language")
@@ -333,7 +326,7 @@ hooks:
 	}
 
 	// Back to git repo: no staged files, failing hook, policy fail with --json, stash during pre-commit
-	_ = os.Chdir(dir)
+	t.Chdir(dir)
 	cfgWithToolsAndFail := `
 tools:
   go:
@@ -349,9 +342,15 @@ hooks:
     - name: fail
       run: exit 1
 `
-	_ = os.WriteFile(filepath.Join(dir, "hooks.yaml"), []byte(cfgWithToolsAndFail), 0600)
-	_ = runList(listCmd, nil)
-	_ = runValidate(validateCmd, nil)
+	if err := os.WriteFile(filepath.Join(dir, "hooks.yaml"), []byte(cfgWithToolsAndFail), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runList(listCmd, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := runValidate(validateCmd, nil); err != nil {
+		t.Fatal(err)
+	}
 
 	// No staged files
 	allFiles = false
@@ -360,11 +359,19 @@ hooks:
 	}
 
 	// Stage 2 files -> policy fail with --json
-	_ = os.WriteFile(filepath.Join(dir, "f1.txt"), []byte("1"), 0600)
-	_ = os.WriteFile(filepath.Join(dir, "f2.txt"), []byte("2"), 0600)
-	_ = exec.Command("git", "add", "f1.txt", "f2.txt").Run()
+	if err := os.WriteFile(filepath.Join(dir, "f1.txt"), []byte("1"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "f2.txt"), []byte("2"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.Command("git", "add", "f1.txt", "f2.txt").Run(); err != nil {
+		t.Fatal(err)
+	}
 	// Also create unstaged file to exercise autostash in runHook
-	_ = os.WriteFile(filepath.Join(dir, "unstaged.txt"), []byte("u"), 0600)
+	if err := os.WriteFile(filepath.Join(dir, "unstaged.txt"), []byte("u"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	jsonOutput = true
 	if err := runHook(runCmd, []string{"pre-commit"}); err == nil {
 		t.Error("expected policy failure")
@@ -372,7 +379,9 @@ hooks:
 	jsonOutput = false
 
 	// Failing hook with --cached --verbose
-	_ = os.WriteFile(filepath.Join(dir, "hooks.yaml"), []byte("hooks:\n  pre-commit:\n    - name: fail\n      run: exit 1\n"), 0600)
+	if err := os.WriteFile(filepath.Join(dir, "hooks.yaml"), []byte("hooks:\n  pre-commit:\n    - name: fail\n      run: exit 1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	useCache = true
 	verbose = true
 	if err := runHook(runCmd, []string{"pre-commit"}); err == nil {
@@ -382,26 +391,36 @@ hooks:
 	verbose = false
 
 	// Remote policy list & fetch error paths
-	_ = os.WriteFile(filepath.Join(dir, "hooks.yaml"), []byte("policies:\n  type: raw\n  policies:\n    - url: https://127.0.0.1:1/p.yaml\n  localPolicies:\n    - name: lp\n      rules:\n        max_files_changed: 5\nhooks: {}\n"), 0600)
-	_ = runPolicyList(policyListCmd, nil)
+	if err := os.WriteFile(filepath.Join(dir, "hooks.yaml"), []byte("policies:\n  type: raw\n  policies:\n    - url: https://127.0.0.1:1/p.yaml\n  localPolicies:\n    - name: lp\n      rules:\n        max_files_changed: 5\nhooks: {}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runPolicyList(policyListCmd, nil); err != nil {
+		t.Fatal(err)
+	}
 	if err := runPolicyFetch(policyFetchCmd, nil); err == nil {
 		t.Error("expected runPolicyFetch error for unreachable remote")
 	}
 	// Install with 0 hooks
-	_ = runInstall(installCmd, nil)
+	if err := runInstall(installCmd, nil); err != nil {
+		t.Fatal(err)
+	}
 	// Completion idempotency & SHELL=""
 	t.Setenv("SHELL", "")
 	_ = identifyShell()
-	_ = setupBash()
+	if err := setupBash(); err != nil {
+		t.Fatal(err)
+	}
 
 	// runHook with --dry-run, --no-color, --only, --skip, cleanRoom prompt abort, and missing hook type
-	_ = os.WriteFile(filepath.Join(dir, "hooks.yaml"), []byte("hooks:\n  pre-commit:\n    - name: ok\n      run: echo ok\n"), 0600)
+	if err := os.WriteFile(filepath.Join(dir, "hooks.yaml"), []byte("hooks:\n  pre-commit:\n    - name: ok\n      run: echo ok\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	dryRun = true
 	noColor = true
 	allFiles = true
 	onlyFlags = []string{"ok"}
 	skipFlags = []string{"other"}
-	_ = runHook(runCmd, []string{"pre-commit"})
+	_ = runHook(runCmd, []string{"pre-commit"}) //nolint:errcheck // dry-run exercise
 	dryRun = false
 	noColor = false
 	onlyFlags = nil
@@ -409,7 +428,7 @@ hooks:
 
 	cleanRoom = true
 	assumeYes = false
-	_ = runHook(runCmd, []string{"pre-commit"}) // aborts on promptConfirm without stdin
+	_ = runHook(runCmd, []string{"pre-commit"}) //nolint:errcheck // aborts on promptConfirm without stdin
 	cleanRoom = false
 	allFiles = false
 
@@ -418,7 +437,7 @@ hooks:
 	}
 
 	// Non-git dir for install/uninstall/runDirectCmd error
-	_ = os.Chdir(emptyDir)
+	t.Chdir(emptyDir)
 	if err := runInstall(installCmd, nil); err == nil {
 		t.Error("expected runInstall error outside git repo")
 	}
@@ -439,7 +458,7 @@ hooks:
 	}
 
 	// Migrate already exists error
-	_ = os.Chdir(dir)
+	t.Chdir(dir)
 	if err := runMigrate(migrateCmd, nil); err == nil {
 		t.Error("expected runMigrate error when hooks.yaml exists")
 	}

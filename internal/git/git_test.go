@@ -140,14 +140,7 @@ func TestUninstallHook_NotExists(t *testing.T) {
 func initTempGitRepo(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
-	origDir, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chdir(origDir) })
-	if err := os.Chdir(dir); err != nil {
-		t.Fatal(err)
-	}
+	t.Chdir(dir)
 	for _, args := range [][]string{
 		{"init"},
 		{"config", "user.email", "test@example.com"},
@@ -186,24 +179,33 @@ func TestTempRepo_HooksStashCleanRoomAndPushFiles(t *testing.T) {
 
 	// Install backup + uninstall restore
 	hookPath := filepath.Join(hooksDir, "pre-commit")
-	_ = os.MkdirAll(hooksDir, 0755)
-	if err := os.WriteFile(hookPath, []byte("#!/bin/sh\necho custom\n"), 0755); err != nil {
-		t.Fatal(err)
+	if mkdirErr := os.MkdirAll(hooksDir, 0755); mkdirErr != nil {
+		t.Fatal(mkdirErr)
 	}
-	if err := UninstallHook("pre-commit"); err == nil {
+	//nolint:gosec // G306: test hook script must be executable
+	if writeErr := os.WriteFile(hookPath, []byte("#!/bin/sh\necho custom\n"), 0755); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	if uninstErr := UninstallHook("pre-commit"); uninstErr == nil {
 		t.Error("UninstallHook should refuse to remove non-HookRunner hook")
 	}
-	if err := InstallHook("pre-commit", "/usr/local/bin/hookrunner"); err != nil {
-		t.Fatalf("InstallHook failed: %v", err)
+	if instErr := InstallHook("pre-commit", "/usr/local/bin/hookrunner"); instErr != nil {
+		t.Fatalf("InstallHook failed: %v", instErr)
 	}
-	data, _ := os.ReadFile(hookPath)
+	data, readErr := os.ReadFile(hookPath)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
 	if !strings.Contains(string(data), `"$@"`) {
 		t.Error("installed hook should forward \"$@\"")
 	}
-	if err := UninstallHook("pre-commit"); err != nil {
-		t.Fatalf("UninstallHook failed: %v", err)
+	if uninstErr := UninstallHook("pre-commit"); uninstErr != nil {
+		t.Fatalf("UninstallHook failed: %v", uninstErr)
 	}
-	restored, _ := os.ReadFile(hookPath)
+	restored, readErr := os.ReadFile(hookPath)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
 	if !strings.Contains(string(restored), "echo custom") {
 		t.Errorf("expected custom hook restored, got %s", string(restored))
 	}
@@ -215,14 +217,14 @@ func TestTempRepo_HooksStashCleanRoomAndPushFiles(t *testing.T) {
 	}
 
 	// StashUnstaged & PopStash + StageFiles + CleanRoom
-	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("staged\n"), 0600); err != nil {
-		t.Fatal(err)
+	if writeErr := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("staged\n"), 0600); writeErr != nil {
+		t.Fatal(writeErr)
 	}
-	if err := StageFiles(dir, []string{"a.txt"}); err != nil {
-		t.Fatalf("StageFiles failed: %v", err)
+	if stageErr := StageFiles(dir, []string{"a.txt"}); stageErr != nil {
+		t.Fatalf("StageFiles failed: %v", stageErr)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "untracked.txt"), []byte("unstaged\n"), 0600); err != nil {
-		t.Fatal(err)
+	if writeErr := os.WriteFile(filepath.Join(dir, "untracked.txt"), []byte("unstaged\n"), 0600); writeErr != nil {
+		t.Fatal(writeErr)
 	}
 	if !HasUnstagedChanges() {
 		t.Error("expected HasUnstagedChanges true")
@@ -231,68 +233,84 @@ func TestTempRepo_HooksStashCleanRoomAndPushFiles(t *testing.T) {
 	if err != nil || !stashed {
 		t.Fatalf("StashUnstaged failed: stashed=%v err=%v", stashed, err)
 	}
-	if err := PopStash(); err != nil {
-		t.Fatalf("PopStash failed: %v", err)
+	if popErr := PopStash(); popErr != nil {
+		t.Fatalf("PopStash failed: %v", popErr)
 	}
 
 	cr, err := CreateCleanRoom()
 	if err != nil {
 		t.Fatalf("CreateCleanRoom failed: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(cr, "a.txt")); err != nil {
-		t.Errorf("expected a.txt in clean room: %v", err)
+	if _, statErr := os.Stat(filepath.Join(cr, "a.txt")); statErr != nil {
+		t.Errorf("expected a.txt in clean room: %v", statErr)
 	}
-	if err := CleanupCleanRoom(cr); err != nil {
-		t.Fatalf("CleanupCleanRoom failed: %v", err)
+	if cleanErr := CleanupCleanRoom(cr); cleanErr != nil {
+		t.Fatalf("CleanupCleanRoom failed: %v", cleanErr)
 	}
-	if err := CleanupCleanRoom(""); err != nil {
-		t.Fatalf("CleanupCleanRoom empty failed: %v", err)
+	if cleanErr := CleanupCleanRoom(""); cleanErr != nil {
+		t.Fatalf("CleanupCleanRoom empty failed: %v", cleanErr)
 	}
 
 	// Merge & rebase markers
-	_ = os.WriteFile(filepath.Join(gitDir, "MERGE_HEAD"), []byte("0000"), 0600)
+	if writeErr := os.WriteFile(filepath.Join(gitDir, "MERGE_HEAD"), []byte("0000"), 0600); writeErr != nil {
+		t.Fatal(writeErr)
+	}
 	if !IsMerging() {
 		t.Error("expected IsMerging true")
 	}
 	_ = os.Remove(filepath.Join(gitDir, "MERGE_HEAD"))
-	_ = os.WriteFile(filepath.Join(gitDir, "REBASE_HEAD"), []byte("0000"), 0600)
+	if writeErr := os.WriteFile(filepath.Join(gitDir, "REBASE_HEAD"), []byte("0000"), 0600); writeErr != nil {
+		t.Fatal(writeErr)
+	}
 	if !IsRebasing() {
 		t.Error("expected IsRebasing true")
 	}
 	_ = os.Remove(filepath.Join(gitDir, "REBASE_HEAD"))
 
-	if err := InstallHook("bad hook", "/bin/true"); err == nil {
+	if instErr := InstallHook("bad hook", "/bin/true"); instErr == nil {
 		t.Error("expected invalid hook type error")
 	}
-	if err := StageFiles(dir, nil); err != nil {
-		t.Errorf("StageFiles nil should be no-op: %v", err)
+	if stageErr := StageFiles(dir, nil); stageErr != nil {
+		t.Errorf("StageFiles nil should be no-op: %v", stageErr)
 	}
 
 	// Non-git dir checks
 	nonGit := t.TempDir()
-	_ = os.Chdir(nonGit)
+	t.Chdir(nonGit)
 	if IsInsideWorkTree() || IsMerging() || IsRebasing() || HasUnstagedChanges() {
 		t.Error("expected false in non-git dir")
 	}
-	if _, err := FindRepoRoot(); err == nil {
+	if _, rootErr := FindRepoRoot(); rootErr == nil {
 		t.Error("expected FindRepoRoot error in non-git dir")
 	}
-	if _, err := FindHooksDir(); err == nil {
+	if _, hooksErr := FindHooksDir(); hooksErr == nil {
 		t.Error("expected FindHooksDir error in non-git dir")
 	}
-	if _, err := FindGitDir(); err == nil {
+	if _, gitErr := FindGitDir(); gitErr == nil {
 		t.Error("expected FindGitDir error in non-git dir")
 	}
 
 	// Test GetPushFiles with a bare upstream remote
 	remoteDir := t.TempDir()
-	_ = exec.Command("git", "init", "--bare", remoteDir).Run()
+	if out, initErr := exec.Command("git", "init", "--bare", remoteDir).CombinedOutput(); initErr != nil {
+		t.Fatalf("git init --bare failed: %v\n%s", initErr, string(out))
+	}
 	localDir := initTempGitRepo(t)
-	_ = exec.Command("git", "remote", "add", "origin", remoteDir).Run()
-	_ = exec.Command("git", "push", "-u", "origin", "HEAD").Run()
-	_ = os.WriteFile(filepath.Join(localDir, "pushed.txt"), []byte("p\n"), 0600)
-	_ = exec.Command("git", "add", "pushed.txt").Run()
-	_ = exec.Command("git", "commit", "-m", "second").Run()
+	if out, remErr := exec.Command("git", "remote", "add", "origin", remoteDir).CombinedOutput(); remErr != nil {
+		t.Fatalf("git remote add failed: %v\n%s", remErr, string(out))
+	}
+	if out, pushErr := exec.Command("git", "push", "-u", "origin", "HEAD").CombinedOutput(); pushErr != nil {
+		t.Fatalf("git push failed: %v\n%s", pushErr, string(out))
+	}
+	if writeErr := os.WriteFile(filepath.Join(localDir, "pushed.txt"), []byte("p\n"), 0600); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	if out, addErr := exec.Command("git", "add", "pushed.txt").CombinedOutput(); addErr != nil {
+		t.Fatalf("git add failed: %v\n%s", addErr, string(out))
+	}
+	if out, cmtErr := exec.Command("git", "commit", "-m", "second").CombinedOutput(); cmtErr != nil {
+		t.Fatalf("git commit failed: %v\n%s", cmtErr, string(out))
+	}
 	pf, err := GetPushFiles()
 	if err != nil || len(pf) != 1 || pf[0] != "pushed.txt" {
 		t.Errorf("expected [pushed.txt], got pf=%v err=%v", pf, err)

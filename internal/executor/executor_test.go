@@ -335,6 +335,7 @@ func TestRun_ExecutesRunScriptToolRootPipedAndCache(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(subDir, "app.ts"), []byte("const x = 1;"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	//nolint:gosec // G306: test script must be executable
 	if err := os.WriteFile(filepath.Join(scriptsDir, "ok.sh"), []byte("#!/bin/sh\necho script-ok\n"), 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -354,10 +355,10 @@ func TestRun_ExecutesRunScriptToolRootPipedAndCache(t *testing.T) {
 					Piped:  true,
 				},
 				{
-					Name: "files-cmd-hook",
+					Name:     "files-cmd-hook",
 					FilesCmd: "echo app.ts",
-					Root: "frontend",
-					Run:  "echo {files}",
+					Root:     "frontend",
+					Run:      "echo {files}",
 				},
 				{
 					Name: "skip-ci",
@@ -518,15 +519,21 @@ func TestRun_TimeoutFailureConditionsAndStageFixed(t *testing.T) {
 
 	// StageFixed in a real temp git repo
 	gitDir := t.TempDir()
-	orig, _ := os.Getwd()
-	_ = os.Chdir(gitDir)
-	defer func() { _ = os.Chdir(orig) }()
+	t.Chdir(gitDir)
 	for _, a := range [][]string{{"init"}, {"config", "user.email", "a@b.c"}, {"config", "user.name", "A"}} {
-		_ = execCommand("git", a...)
+		if err := execCommand("git", a...); err != nil {
+			t.Fatal(err)
+		}
 	}
-	_ = os.WriteFile(filepath.Join(gitDir, "f.txt"), []byte("1"), 0600)
-	_ = execCommand("git", "add", "f.txt")
-	_ = execCommand("git", "commit", "-m", "init")
+	if err := os.WriteFile(filepath.Join(gitDir, "f.txt"), []byte("1"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := execCommand("git", "add", "f.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if err := execCommand("git", "commit", "-m", "init"); err != nil {
+		t.Fatal(err)
+	}
 	sfCfg := &config.Config{
 		Hooks: map[string][]config.Hook{
 			"pre-commit": {{Name: "fix", Run: "echo 2 > f.txt", StageFixed: true}},

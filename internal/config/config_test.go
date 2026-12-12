@@ -260,11 +260,15 @@ hooks:
 	}
 
 	// Invalid YAML and unsupported extension
-	_ = os.WriteFile(filepath.Join(dir, "bad.yaml"), []byte("hooks:\n  - [unclosed"), 0600)
+	if err := os.WriteFile(filepath.Join(dir, "bad.yaml"), []byte("hooks:\n  - [unclosed"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := loadFile(filepath.Join(dir, "bad.yaml")); err == nil {
 		t.Error("expected YAML error")
 	}
-	_ = os.WriteFile(filepath.Join(dir, "bad.json"), []byte("{bad"), 0600)
+	if err := os.WriteFile(filepath.Join(dir, "bad.json"), []byte("{bad"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := loadFile(filepath.Join(dir, "bad.json")); err == nil {
 		t.Error("expected JSON error")
 	}
@@ -274,13 +278,19 @@ hooks:
 
 	// Extends missing file & local invalid file warning
 	extErrDir := t.TempDir()
-	_ = os.WriteFile(filepath.Join(extErrDir, "hooks.yaml"), []byte("extends:\n  - missing.yaml\n"), 0600)
+	if err := os.WriteFile(filepath.Join(extErrDir, "hooks.yaml"), []byte("extends:\n  - missing.yaml\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	if _, _, err := Load(extErrDir); err == nil {
 		t.Error("expected error for missing extended config")
 	}
 	localWarnDir := t.TempDir()
-	_ = os.WriteFile(filepath.Join(localWarnDir, "hooks.yaml"), []byte("hooks:\n  pre-commit:\n    - name: a\n      run: echo a\n"), 0600)
-	_ = os.WriteFile(filepath.Join(localWarnDir, "hooks-local.yaml"), []byte("hooks:\n  - [bad"), 0600)
+	if err := os.WriteFile(filepath.Join(localWarnDir, "hooks.yaml"), []byte("hooks:\n  pre-commit:\n    - name: a\n      run: echo a\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(localWarnDir, "hooks-local.yaml"), []byte("hooks:\n  - [bad"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	if cfg2, _, err := Load(localWarnDir); err != nil || cfg2 == nil {
 		t.Errorf("expected Load to succeed with warning on bad local override: %v", err)
 	}

@@ -889,7 +889,7 @@ func runMigrate(cmd *cobra.Command, args []string) error {
 	}
 
 	outPath := filepath.Join(workDir, "hooks.yaml")
-	if _, err := os.Stat(outPath); err == nil {
+	if _, statErr := os.Stat(outPath); statErr == nil {
 		return fmt.Errorf("hooks.yaml already exists at %s", outPath)
 	}
 

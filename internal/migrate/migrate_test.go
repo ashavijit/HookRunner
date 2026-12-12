@@ -76,6 +76,7 @@ func TestFromHuskyDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	script := "#!/usr/bin/env sh\n. \"$(dirname -- \"$0\")/_/husky.sh\"\nnpm test\n"
+	//nolint:gosec // G306: test hook script must be executable
 	if err := os.WriteFile(filepath.Join(husky, "pre-commit"), []byte(script), 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -108,12 +109,16 @@ func TestDetectAndMigrate_Errors(t *testing.T) {
 
 	// DetectAndMigrate for lefthook.yml and .pre-commit-config.yaml
 	lhDir := t.TempDir()
-	_ = os.WriteFile(filepath.Join(lhDir, "lefthook.yml"), []byte("pre-commit:\n  commands:\n    a:\n      run: echo a\n"), 0600)
+	if err := os.WriteFile(filepath.Join(lhDir, "lefthook.yml"), []byte("pre-commit:\n  commands:\n    a:\n      run: echo a\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	if _, src, err := DetectAndMigrate(lhDir); err != nil || src != "lefthook.yml" {
 		t.Errorf("expected lefthook.yml migration, got src=%s err=%v", src, err)
 	}
 	pcDir := t.TempDir()
-	_ = os.WriteFile(filepath.Join(pcDir, ".pre-commit-config.yaml"), []byte("repos:\n  - hooks:\n      - id: lint\n"), 0600)
+	if err := os.WriteFile(filepath.Join(pcDir, ".pre-commit-config.yaml"), []byte("repos:\n  - hooks:\n      - id: lint\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	if _, src, err := DetectAndMigrate(pcDir); err != nil || src != ".pre-commit-config.yaml" {
 		t.Errorf("expected .pre-commit-config.yaml migration, got src=%s err=%v", src, err)
 	}

@@ -270,8 +270,8 @@ func TestFetcher_WithHTTPTest(t *testing.T) {
 	}
 
 	// Second fetch hits memory cache
-	if _, err := f.LoadPolicy(srv.URL + "/p.yaml"); err != nil {
-		t.Fatalf("memory cache fetch failed: %v", err)
+	if _, loadErr := f.LoadPolicy(srv.URL + "/p.yaml"); loadErr != nil {
+		t.Fatalf("memory cache fetch failed: %v", loadErr)
 	}
 
 	// New fetcher hits disk cache + ETag 304

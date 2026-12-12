@@ -165,13 +165,13 @@ func TestEnsureTool_DownloadTarGzAndZip(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/tool.tar.gz":
-			_, _ = w.Write(tgzBytes)
+			_, _ = w.Write(tgzBytes) //nolint:errcheck // test handler
 		case "/tool.zip":
-			_, _ = w.Write(zipBytes)
+			_, _ = w.Write(zipBytes) //nolint:errcheck // test handler
 		case "/bad":
 			w.WriteHeader(http.StatusNotFound)
 		default:
-			_, _ = w.Write([]byte("raw"))
+			_, _ = w.Write([]byte("raw")) //nolint:errcheck // test handler
 		}
 	}))
 	defer srv.Close()

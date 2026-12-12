@@ -1,12 +1,17 @@
 package lua
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"time"
 
 	lua "github.com/yuin/gopher-lua"
 )
+
+const defaultLuaTimeout = 10 * time.Second
 
 type PolicyResult struct {
 	Passed  bool
@@ -23,8 +28,47 @@ func NewRunner(workDir string) *Runner {
 	return &Runner{workDir: workDir}
 }
 
+func newSandboxedState(ctx context.Context) *lua.LState {
+	L := lua.NewState(lua.Options{SkipOpenLibs: true})
+	for _, pair := range []struct {
+		name string
+		fn   lua.LGFunction
+	}{
+		{lua.BaseLibName, lua.OpenBase},
+		{lua.TabLibName, lua.OpenTable},
+		{lua.StringLibName, lua.OpenString},
+		{lua.MathLibName, lua.OpenMath},
+	} {
+		L.Push(L.NewFunction(pair.fn))
+		L.Push(lua.LString(pair.name))
+		L.Call(1, 0)
+	}
+	L.SetContext(ctx)
+	return L
+}
+
+func (r *Runner) resolveSafePath(rel string) (string, error) {
+	absWorkDir, err := filepath.Abs(r.workDir)
+	if err != nil {
+		return "", err
+	}
+	joined := filepath.Join(absWorkDir, rel)
+	absTarget, err := filepath.Abs(joined)
+	if err != nil {
+		return "", err
+	}
+	relPath, err := filepath.Rel(absWorkDir, absTarget)
+	if err != nil || relPath == ".." || strings.HasPrefix(relPath, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("path escapes workdir: %s", rel)
+	}
+	return absTarget, nil
+}
+
 func (r *Runner) RunPolicy(scriptPath string, files []string) ([]PolicyResult, error) {
-	L := lua.NewState()
+	ctx, cancel := context.WithTimeout(context.Background(), defaultLuaTimeout)
+	defer cancel()
+
+	L := newSandboxedState(ctx)
 	defer L.Close()
 
 	var results []PolicyResult
@@ -46,7 +90,12 @@ func (r *Runner) RunPolicy(scriptPath string, files []string) ([]PolicyResult, e
 
 	L.SetGlobal("read_file", L.NewFunction(func(L *lua.LState) int {
 		path := L.CheckString(1)
-		fullPath := filepath.Join(r.workDir, path)
+		fullPath, err := r.resolveSafePath(path)
+		if err != nil {
+			L.Push(lua.LNil)
+			L.Push(lua.LString(err.Error()))
+			return 2
+		}
 		data, err := os.ReadFile(fullPath)
 		if err != nil {
 			L.Push(lua.LNil)
@@ -83,9 +132,12 @@ func (r *Runner) RunPolicy(scriptPath string, files []string) ([]PolicyResult, e
 	checkFn := L.GetGlobal("check")
 	if checkFn.Type() == lua.LTFunction {
 		for _, file := range files {
-			content, err := os.ReadFile(filepath.Join(r.workDir, file))
-			if err != nil {
-				content = []byte{} // Empty content if file can't be read
+			safePath, pathErr := r.resolveSafePath(file)
+			var content []byte
+			if pathErr == nil {
+				if data, err := os.ReadFile(safePath); err == nil {
+					content = data
+				}
 			}
 
 			if err := L.CallByParam(lua.P{
@@ -114,7 +166,10 @@ func (r *Runner) RunPolicy(scriptPath string, files []string) ([]PolicyResult, e
 }
 
 func (r *Runner) RunScript(scriptPath string) error {
-	L := lua.NewState()
+	ctx, cancel := context.WithTimeout(context.Background(), defaultLuaTimeout)
+	defer cancel()
+
+	L := newSandboxedState(ctx)
 	defer L.Close()
 
 	L.SetGlobal("workdir", lua.LString(r.workDir))

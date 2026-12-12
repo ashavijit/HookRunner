@@ -1,12 +1,16 @@
 package executor
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -14,6 +18,7 @@ import (
 	"github.com/ashavijit/hookrunner/internal/cache"
 	"github.com/ashavijit/hookrunner/internal/config"
 	"github.com/ashavijit/hookrunner/internal/dag"
+	"github.com/ashavijit/hookrunner/internal/git"
 	luapkg "github.com/ashavijit/hookrunner/internal/lua"
 	"github.com/ashavijit/hookrunner/internal/policy"
 	"github.com/ashavijit/hookrunner/internal/tool"
@@ -21,12 +26,13 @@ import (
 )
 
 type Result struct {
-	Name     string
-	Success  bool
-	Skipped  bool
-	Duration time.Duration
-	Output   string
-	Error    error
+	Name       string
+	Success    bool
+	Skipped    bool
+	Duration   time.Duration
+	Output     string
+	Error      error
+	stageFiles []string
 }
 
 type Options struct {
@@ -38,16 +44,22 @@ type Options struct {
 	JSONOutput bool
 	NoColor    bool
 	UseCache   bool
+	Force      bool
 	SkipHooks  []string
+	OnlyHooks  []string
+	HookArgs   []string
+	Stdin      io.Reader
 	CommitMsg  string
 }
 
 type Executor struct {
-	toolMgr *tool.Manager
-	config  *config.Config
-	workDir string
-	opts    Options
-	cache   *cache.Cache
+	toolMgr        *tool.Manager
+	config         *config.Config
+	workDir        string
+	opts           Options
+	cache          *cache.Cache
+	effectiveRules *policy.PolicyRules
+	stdinBytes     []byte
 }
 
 func New(cfg *config.Config, toolMgr *tool.Manager, workDir string) *Executor {
@@ -86,6 +98,14 @@ func (e *Executor) Run(hookType string, files []string, allFiles bool) []Result 
 		return e.dryRun(executionPlan, files, allFiles)
 	}
 
+	if e.opts.Stdin != nil {
+		if data, err := io.ReadAll(e.opts.Stdin); err == nil {
+			e.stdinBytes = data
+		}
+	} else {
+		e.stdinBytes = nil
+	}
+
 	var results []Result
 	failed := false
 	totalHooks := 0
@@ -111,13 +131,27 @@ func (e *Executor) Run(hookType string, files []string, allFiles bool) []Result 
 		batchResults := e.runBatch(batch, files, allFiles)
 		results = append(results, batchResults...)
 
-		for _, r := range batchResults {
+		var filesToStage []string
+		for i, r := range batchResults {
 			hookIndex++
+			if len(r.stageFiles) > 0 {
+				filesToStage = append(filesToStage, r.stageFiles...)
+			}
 			if !r.Success && !r.Skipped {
 				failed = true
-				if e.opts.FailFast {
+				if e.opts.FailFast || (i < len(batch) && batch[i].FailFast) {
 					break
 				}
+			}
+		}
+		if len(filesToStage) > 0 {
+			if stageErr := git.StageFiles(e.workDir, filesToStage); stageErr != nil {
+				results = append(results, Result{
+					Name:    "stage_fixed",
+					Success: false,
+					Error:   stageErr,
+				})
+				failed = true
 			}
 		}
 	}
@@ -191,23 +225,7 @@ func (e *Executor) CheckPolicies(files []string, commitMsg string) *policy.EvalR
 	registry := policy.NewRegistry(e.workDir, cacheDir)
 
 	p := e.config.Policies
-	userCfg := &policy.UserConfig{
-		Type: p.Type,
-	}
-
-	for _, ref := range p.Policies {
-		userCfg.Policies = append(userCfg.Policies, policy.PolicyRef{URL: ref.URL})
-	}
-
-	for _, lp := range p.LocalPolicies {
-		userCfg.LocalPolicies = append(userCfg.LocalPolicies, policy.LocalPolicy{
-			Name:        lp.Name,
-			Version:     lp.Version,
-			Description: lp.Description,
-			Metadata:    lp.Metadata,
-			Rules:       convertRules(lp.Rules),
-		})
-	}
+	userCfg := policy.FromConfigPolicies(p)
 
 	merged, err := registry.Load(userCfg)
 	if err != nil {
@@ -221,7 +239,26 @@ func (e *Executor) CheckPolicies(files []string, commitMsg string) *policy.EvalR
 		return nil
 	}
 
-	result := policy.Evaluate(&merged.EffectiveRules, files, commitMsg)
+	e.effectiveRules = &merged.EffectiveRules
+	result := policy.EvaluateInDir(&merged.EffectiveRules, e.workDir, files, commitMsg)
+
+	if len(merged.EffectiveRules.EnforceHooks) > 0 {
+		configured := make(map[string]bool)
+		for _, hookList := range e.config.Hooks {
+			for _, h := range hookList {
+				configured[h.Name] = true
+			}
+		}
+		for _, requiredHook := range merged.EffectiveRules.EnforceHooks {
+			if !configured[requiredHook] {
+				result.Violations = append(result.Violations, policy.Violation{
+					Rule:    "enforce_hooks",
+					Message: fmt.Sprintf("required hook %q is not configured", requiredHook),
+				})
+			}
+		}
+		result.Passed = len(result.Violations) == 0
+	}
 
 	if len(p.LuaScripts) > 0 {
 		type luaResult struct {
@@ -279,47 +316,45 @@ func (e *Executor) CheckPolicies(files []string, commitMsg string) *policy.EvalR
 	return &result
 }
 
-func convertRules(r config.PolicyRules) policy.PolicyRules {
-	var cm *policy.CommitMessageRule
-	if r.CommitMessage != nil {
-		cm = &policy.CommitMessageRule{
-			Regex: r.CommitMessage.Regex,
-			Error: r.CommitMessage.Error,
-		}
-	}
-
-	patterns := make([]policy.ForbiddenContentPattern, 0, len(r.ForbidFileContent))
-	for _, p := range r.ForbidFileContent {
-		patterns = append(patterns, policy.ForbiddenContentPattern{
-			Pattern:     p.Pattern,
-			Description: p.Description,
-		})
-	}
-
-	return policy.PolicyRules{
-		ForbidFiles:          r.ForbidFiles,
-		ForbidDirectories:    r.ForbidDirectories,
-		ForbidFileExtensions: r.ForbidFileExtensions,
-		RequiredFiles:        r.RequiredFiles,
-		MaxFileSizeKB:        r.MaxFileSizeKB,
-		MaxFilesChanged:      r.MaxFilesChanged,
-		ForbidFileContent:    patterns,
-		ExcludeExtensions:    r.ExcludeExtensions,
-		CommitMessage:        cm,
-		EnforceHooks:         r.EnforceHooks,
-		HookTimeBudgetMs:     r.HookTimeBudgetMs,
-		MaxParallelHooks:     r.MaxParallelHooks,
-	}
-}
-
 func (e *Executor) runBatch(hooks []config.Hook, files []string, allFiles bool) []Result {
 	var wg sync.WaitGroup
 	results := make([]Result, len(hooks))
+
+	maxParallel := 0
+	if e.effectiveRules != nil && e.effectiveRules.MaxParallelHooks > 0 {
+		maxParallel = e.effectiveRules.MaxParallelHooks
+	}
+	var sem chan struct{}
+	if maxParallel > 0 {
+		sem = make(chan struct{}, maxParallel)
+	}
+
+	hasPiped := false
+	for _, h := range hooks {
+		if h.Piped {
+			hasPiped = true
+			break
+		}
+	}
+
+	if hasPiped {
+		for i, hook := range hooks {
+			results[i] = e.runHook(hook, files, allFiles)
+			if !results[i].Success && !results[i].Skipped && (e.opts.FailFast || hook.FailFast) {
+				break
+			}
+		}
+		return results
+	}
 
 	for i, hook := range hooks {
 		wg.Add(1)
 		go func(idx int, h config.Hook) {
 			defer wg.Done()
+			if sem != nil {
+				sem <- struct{}{}
+				defer func() { <-sem }()
+			}
 			results[idx] = e.runHook(h, files, allFiles)
 		}(i, hook)
 	}
@@ -328,23 +363,64 @@ func (e *Executor) runBatch(hooks []config.Hook, files []string, allFiles bool) 
 	return results
 }
 
+func evalCondition(cond string) bool {
+	for _, part := range strings.Split(cond, ",") {
+		c := strings.TrimSpace(part)
+		if c == "" {
+			continue
+		}
+		switch strings.ToLower(c) {
+		case "merge":
+			if git.IsMerging() {
+				return true
+			}
+		case "rebase":
+			if git.IsRebasing() {
+				return true
+			}
+		case "ci":
+			if os.Getenv("CI") != "" {
+				return true
+			}
+		default:
+			if val := os.Getenv(c); val != "" && val != "0" && val != "false" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (e *Executor) shouldSkip(hook config.Hook) (bool, string) {
+	if e.opts.Force {
+		return false, ""
+	}
+
+	if len(e.opts.OnlyHooks) > 0 {
+		matched := false
+		for _, only := range e.opts.OnlyHooks {
+			if only == hook.Name {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return true, "--only filter"
+		}
+	}
+
 	for _, skip := range e.opts.SkipHooks {
 		if skip == hook.Name {
-			return true, "SKIP env"
+			return true, "SKIP"
 		}
 	}
 
-	if hook.Skip != "" {
-		if val := os.Getenv(hook.Skip); val != "" && val != "0" && val != "false" {
-			return true, "skip condition"
-		}
+	if hook.Skip != "" && evalCondition(hook.Skip) {
+		return true, "skip condition"
 	}
 
-	if hook.Only != "" {
-		if val := os.Getenv(hook.Only); val == "" || val == "0" || val == "false" {
-			return true, "only condition"
-		}
+	if hook.Only != "" && !evalCondition(hook.Only) {
+		return true, "only condition"
 	}
 
 	for _, excludeTag := range e.config.ExcludeTags {
@@ -370,10 +446,28 @@ func (e *Executor) runHook(hook config.Hook, files []string, allFiles bool) Resu
 		return result
 	}
 
-	var matchedFiles []string
+	hookFiles := files
+	if hook.FilesCmd != "" {
+		cmdFiles, cmdErr := e.runFilesCmd(hook)
+		if cmdErr != nil {
+			result.Error = cmdErr
+			result.Duration = time.Since(start)
+			return result
+		}
+		hookFiles = cmdFiles
+	}
+
+	var repoMatchedFiles []string
 	if !allFiles {
-		matchedFiles = e.filterFiles(files, hook)
-		if len(matchedFiles) == 0 {
+		repoMatchedFiles = e.filterFiles(hookFiles, hook)
+		if len(repoMatchedFiles) == 0 && hook.FilesCmd == "" {
+			result.Skipped = true
+			result.Success = true
+			result.Duration = time.Since(start)
+			result.Output = "skipped (no matching files)"
+			return result
+		}
+		if hook.FilesCmd != "" && len(repoMatchedFiles) == 0 {
 			result.Skipped = true
 			result.Success = true
 			result.Duration = time.Since(start)
@@ -381,14 +475,26 @@ func (e *Executor) runHook(hook config.Hook, files []string, allFiles bool) Resu
 			return result
 		}
 	} else {
-		matchedFiles = files
+		repoMatchedFiles = hookFiles
 	}
 
-	hookHash := cache.ComputeHookHash(hook.Tool, hook.Args, hook.Files, hook.Glob, hook.Exclude)
+	matchedFiles := repoMatchedFiles
+	if hook.Root != "" {
+		matchedFiles = rebaseFilesToRoot(repoMatchedFiles, hook.Root)
+		if !allFiles && len(matchedFiles) == 0 {
+			result.Skipped = true
+			result.Success = true
+			result.Duration = time.Since(start)
+			result.Output = "skipped (no matching files in root)"
+			return result
+		}
+	}
 
-	if e.opts.UseCache && len(matchedFiles) > 0 {
-		absFiles := make([]string, len(matchedFiles))
-		for i, f := range matchedFiles {
+	hookHash := cache.ComputeHookConfigHash(hook, e.opts.Fix)
+
+	if e.opts.UseCache && !e.opts.Force && len(repoMatchedFiles) > 0 {
+		absFiles := make([]string, len(repoMatchedFiles))
+		for i, f := range repoMatchedFiles {
 			absFiles[i] = filepath.Join(e.workDir, f)
 		}
 		cached, uncached := e.cache.IsCached(hook.Name, absFiles, hookHash)
@@ -418,11 +524,12 @@ func (e *Executor) runHook(hook config.Hook, files []string, allFiles bool) Resu
 	}
 
 	if hook.Run != "" {
+		runCmdStr := expandPlaceholdersInCommand(hook.Run, matchedFiles, files, e.opts.HookArgs)
 		shell := "sh"
-		shellArgs := []string{"-c", hook.Run}
-		if strings.Contains(os.Getenv("OS"), "Windows") {
+		shellArgs := []string{"-c", runCmdStr}
+		if runtime.GOOS == "windows" {
 			shell = "cmd"
-			shellArgs = []string{"/c", hook.Run}
+			shellArgs = []string{"/c", runCmdStr}
 		}
 		cmd = exec.CommandContext(ctx, shell, shellArgs...)
 	} else if hook.Script != "" {
@@ -451,17 +558,38 @@ func (e *Executor) runHook(hook config.Hook, files []string, allFiles bool) Resu
 		if e.opts.Fix && len(hook.FixArgs) > 0 {
 			args = hook.FixArgs
 		}
-		cmd = exec.CommandContext(ctx, toolPath, args...)
+		expandedArgs := expandPlaceholdersInArgs(args, matchedFiles, files, e.opts.HookArgs)
+		cmd = exec.CommandContext(ctx, toolPath, expandedArgs...)
 	} else {
 		result.Error = fmt.Errorf("hook must have tool, run, or script")
 		result.Duration = time.Since(start)
 		return result
 	}
 
+	configureProcessGroup(cmd)
 	cmd.Dir = workDir
 	cmd.Env = e.buildEnv(hook)
+	if !hook.Interactive && len(e.stdinBytes) > 0 {
+		cmd.Stdin = bytes.NewReader(e.stdinBytes)
+	}
 
-	output, err := cmd.CombinedOutput()
+	var output []byte
+	var err error
+	if hook.Interactive {
+		cmd.Stdin = os.Stdin
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		err = cmd.Run()
+	} else if (e.opts.Verbose && !e.opts.Quiet && !e.opts.JSONOutput) || hook.Piped {
+		var buf bytes.Buffer
+		mw := io.MultiWriter(&buf, os.Stdout)
+		cmd.Stdout = mw
+		cmd.Stderr = mw
+		err = cmd.Run()
+		output = buf.Bytes()
+	} else {
+		output, err = cmd.CombinedOutput()
+	}
 
 	result.Duration = time.Since(start)
 	result.Output = string(output)
@@ -473,9 +601,9 @@ func (e *Executor) runHook(hook config.Hook, files []string, allFiles bool) Resu
 
 	if err != nil {
 		result.Error = err
-		if e.opts.UseCache && len(matchedFiles) > 0 {
-			absFiles := make([]string, len(matchedFiles))
-			for i, f := range matchedFiles {
+		if e.opts.UseCache && len(repoMatchedFiles) > 0 {
+			absFiles := make([]string, len(repoMatchedFiles))
+			for i, f := range repoMatchedFiles {
 				absFiles[i] = filepath.Join(e.workDir, f)
 			}
 			_ = e.cache.Invalidate(hook.Name, absFiles, hookHash) //nolint:errcheck // best-effort cache invalidation
@@ -483,11 +611,24 @@ func (e *Executor) runHook(hook config.Hook, files []string, allFiles bool) Resu
 		return result
 	}
 
+	if e.effectiveRules != nil {
+		if budgetMs, ok := e.effectiveRules.HookTimeBudgetMs[hook.Name]; ok && budgetMs > 0 {
+			if result.Duration.Milliseconds() > int64(budgetMs) {
+				result.Error = fmt.Errorf("hook exceeded time budget: %dms > %dms", result.Duration.Milliseconds(), budgetMs)
+				return result
+			}
+		}
+	}
+
+	if e.opts.Fix && hook.StageFixed && len(repoMatchedFiles) > 0 {
+		result.stageFiles = repoMatchedFiles
+	}
+
 	result.Success = true
 
-	if e.opts.UseCache && len(matchedFiles) > 0 {
-		absFiles := make([]string, len(matchedFiles))
-		for i, f := range matchedFiles {
+	if e.opts.UseCache && len(repoMatchedFiles) > 0 {
+		absFiles := make([]string, len(repoMatchedFiles))
+		for i, f := range repoMatchedFiles {
 			absFiles[i] = filepath.Join(e.workDir, f)
 		}
 		_ = e.cache.MarkPassed(hook.Name, absFiles, hookHash) //nolint:errcheck // best-effort cache update
@@ -496,8 +637,125 @@ func (e *Executor) runHook(hook config.Hook, files []string, allFiles bool) Resu
 	return result
 }
 
+func (e *Executor) runFilesCmd(hook config.Hook) ([]string, error) {
+	shell := "sh"
+	shellArgs := []string{"-c", hook.FilesCmd}
+	if runtime.GOOS == "windows" {
+		shell = "cmd"
+		shellArgs = []string{"/c", hook.FilesCmd}
+	}
+	cmd := exec.Command(shell, shellArgs...)
+	if hook.Root != "" {
+		cmd.Dir = filepath.Join(e.workDir, hook.Root)
+	} else {
+		cmd.Dir = e.workDir
+	}
+	cmd.Env = e.buildEnv(hook)
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("files_cmd failed for %s: %w", hook.Name, err)
+	}
+	var res []string
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" {
+			if hook.Root != "" {
+				line = filepath.ToSlash(filepath.Join(hook.Root, line))
+			}
+			res = append(res, line)
+		}
+	}
+	return res, nil
+}
+
+func rebaseFilesToRoot(files []string, root string) []string {
+	cleanRoot := strings.TrimSuffix(filepath.ToSlash(filepath.Clean(root)), "/")
+	if cleanRoot == "." || cleanRoot == "" {
+		return files
+	}
+	prefix := cleanRoot + "/"
+	var out []string
+	for _, f := range files {
+		norm := filepath.ToSlash(f)
+		if strings.HasPrefix(norm, prefix) {
+			out = append(out, strings.TrimPrefix(norm, prefix))
+		}
+	}
+	return out
+}
+
+func expandPlaceholdersInCommand(cmdStr string, matchedFiles, allFiles, hookArgs []string) string {
+	quote := func(s string) string {
+		if runtime.GOOS == "windows" {
+			return `"` + strings.ReplaceAll(s, `"`, `\"`) + `"`
+		}
+		return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+	}
+	quoteList := func(list []string) string {
+		quoted := make([]string, len(list))
+		for i, f := range list {
+			quoted[i] = quote(f)
+		}
+		return strings.Join(quoted, " ")
+	}
+	pairs := []string{
+		"{staged_files}", quoteList(matchedFiles),
+		"{push_files}", quoteList(matchedFiles),
+		"{files}", quoteList(matchedFiles),
+		"{all_files}", quoteList(allFiles),
+	}
+	for i := 0; i < 3; i++ {
+		val := ""
+		if i < len(hookArgs) {
+			val = quote(hookArgs[i])
+		}
+		pairs = append(pairs, fmt.Sprintf("{%d}", i+1), val)
+	}
+	return strings.NewReplacer(pairs...).Replace(cmdStr)
+}
+
+func expandPlaceholdersInArgs(args, matchedFiles, allFiles, hookArgs []string) []string {
+	expanded := make([]string, 0, len(args))
+	for _, arg := range args {
+		switch arg {
+		case "{staged_files}", "{push_files}", "{files}":
+			expanded = append(expanded, matchedFiles...)
+		case "{all_files}":
+			expanded = append(expanded, allFiles...)
+		case "{1}", "{2}", "{3}":
+			idx := int(arg[1] - '1')
+			if idx < len(hookArgs) {
+				expanded = append(expanded, hookArgs[idx])
+			}
+		default:
+			expanded = append(expanded, arg)
+		}
+	}
+	return expanded
+}
+
 func (e *Executor) buildEnv(hook config.Hook) []string {
-	env := os.Environ()
+	var env []string
+	if len(hook.PassEnv) > 0 {
+		allowed := map[string]bool{
+			"PATH": true, "HOME": true, "USER": true,
+			"TMPDIR": true, "TEMP": true, "TMP": true,
+			"GOPATH": true, "GOROOT": true,
+			"SystemRoot": true, "ComSpec": true,
+		}
+		for _, k := range hook.PassEnv {
+			allowed[k] = true
+		}
+		for _, entry := range os.Environ() {
+			if idx := strings.IndexByte(entry, '='); idx > 0 {
+				if allowed[entry[:idx]] {
+					env = append(env, entry)
+				}
+			}
+		}
+	} else {
+		env = os.Environ()
+	}
 
 	for k, v := range hook.Env {
 		env = append(env, fmt.Sprintf("%s=%s", k, v))
@@ -507,38 +765,79 @@ func (e *Executor) buildEnv(hook config.Hook) []string {
 }
 
 func (e *Executor) filterFiles(files []string, hook config.Hook) []string {
+	if hook.Files == "" && hook.Glob == "" && hook.Exclude == "" {
+		return files
+	}
+
+	var filesRe, excludeRe *regexp.Regexp
+	if hook.Files != "" {
+		var err error
+		filesRe, err = regexp.Compile(hook.Files)
+		if err != nil {
+			return nil
+		}
+	}
+	if hook.Exclude != "" {
+		if re, err := regexp.Compile(hook.Exclude); err == nil {
+			excludeRe = re
+		}
+	}
+
 	matched := make([]string, 0, len(files))
-
 	for _, f := range files {
-		if hook.Files != "" {
-			re, err := regexp.Compile(hook.Files)
-			if err != nil || !re.MatchString(f) {
-				continue
-			}
+		if filesRe != nil && !filesRe.MatchString(f) {
+			continue
 		}
 
-		if hook.Glob != "" {
-			ok, matchErr := filepath.Match(hook.Glob, filepath.Base(f))
-			if matchErr != nil || !ok {
-				continue
-			}
+		if hook.Glob != "" && !MatchGlob(hook.Glob, f) {
+			continue
 		}
 
-		if hook.Exclude != "" {
-			re, err := regexp.Compile(hook.Exclude)
-			if err == nil && re.MatchString(f) {
-				continue
-			}
+		if excludeRe != nil && excludeRe.MatchString(f) {
+			continue
 		}
 
 		matched = append(matched, f)
 	}
 
-	if hook.Files == "" && hook.Glob == "" {
-		return files
-	}
-
 	return matched
+}
+
+// MatchGlob supports both basename patterns (e.g. "*.go") and recursive "**" path patterns (e.g. "src/**/*.ts").
+func MatchGlob(pattern, filePath string) bool {
+	pattern = filepath.ToSlash(pattern)
+	filePath = filepath.ToSlash(filePath)
+	if !strings.Contains(pattern, "/") {
+		ok, err := filepath.Match(pattern, filepath.Base(filePath))
+		return err == nil && ok
+	}
+	if !strings.Contains(pattern, "**") {
+		ok, err := filepath.Match(pattern, filePath)
+		return err == nil && ok
+	}
+	return matchSegments(strings.Split(pattern, "/"), strings.Split(filePath, "/"))
+}
+
+func matchSegments(patSegs, pathSegs []string) bool {
+	if len(patSegs) == 0 {
+		return len(pathSegs) == 0
+	}
+	if patSegs[0] == "**" {
+		for i := 0; i <= len(pathSegs); i++ {
+			if matchSegments(patSegs[1:], pathSegs[i:]) {
+				return true
+			}
+		}
+		return false
+	}
+	if len(pathSegs) == 0 {
+		return false
+	}
+	ok, err := filepath.Match(patSegs[0], pathSegs[0])
+	if err != nil || !ok {
+		return false
+	}
+	return matchSegments(patSegs[1:], pathSegs[1:])
 }
 
 func PrintResults(results []Result, verbose bool, quiet bool) {
@@ -625,6 +924,43 @@ func indent(s string) string {
 		lines[i] = "    " + line
 	}
 	return strings.Join(lines, "\n")
+}
+
+func PrintResultsJSON(results []Result, policyResult *policy.EvalResult) error {
+	type jsonHookResult struct {
+		Name       string `json:"name"`
+		Success    bool   `json:"success"`
+		Skipped    bool   `json:"skipped"`
+		DurationMs int64  `json:"duration_ms"`
+		Output     string `json:"output,omitempty"`
+		Error      string `json:"error,omitempty"`
+	}
+	payload := struct {
+		Passed  bool               `json:"passed"`
+		Results []jsonHookResult   `json:"results"`
+		Policy  *policy.EvalResult `json:"policy,omitempty"`
+	}{
+		Passed:  !HasFailure(results) && (policyResult == nil || policyResult.Passed),
+		Results: make([]jsonHookResult, len(results)),
+		Policy:  policyResult,
+	}
+	for i, r := range results {
+		errStr := ""
+		if r.Error != nil {
+			errStr = r.Error.Error()
+		}
+		payload.Results[i] = jsonHookResult{
+			Name:       r.Name,
+			Success:    r.Success,
+			Skipped:    r.Skipped,
+			DurationMs: r.Duration.Milliseconds(),
+			Output:     r.Output,
+			Error:      errStr,
+		}
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(payload)
 }
 
 func HasFailure(results []Result) bool {

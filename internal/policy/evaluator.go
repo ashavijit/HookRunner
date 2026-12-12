@@ -19,6 +19,17 @@ type EvalResult struct {
 }
 
 func Evaluate(rules *PolicyRules, files []string, commitMsg string) EvalResult {
+	return EvaluateInDir(rules, "", files, commitMsg)
+}
+
+func resolveEvalPath(workDir, file string) string {
+	if workDir == "" || filepath.IsAbs(file) {
+		return file
+	}
+	return filepath.Join(workDir, file)
+}
+
+func EvaluateInDir(rules *PolicyRules, workDir string, files []string, commitMsg string) EvalResult {
 	result := EvalResult{Passed: true}
 
 	if rules == nil {
@@ -87,9 +98,9 @@ func Evaluate(rules *PolicyRules, files []string, commitMsg string) EvalResult {
 	}
 
 	if rules.MaxFileSizeKB > 0 {
-		maxBytes := int64(rules.MaxFileSizeKB * 1024)
+		maxBytes := int64(rules.MaxFileSizeKB) * 1024
 		for _, file := range files {
-			if info, err := os.Stat(file); err == nil {
+			if info, err := os.Stat(resolveEvalPath(workDir, file)); err == nil {
 				if info.Size() > maxBytes {
 					result.Violations = append(result.Violations, Violation{
 						Rule:    "max_file_size_kb",
@@ -100,51 +111,63 @@ func Evaluate(rules *PolicyRules, files []string, commitMsg string) EvalResult {
 		}
 	}
 
-	for _, pattern := range rules.ForbidFileContent {
-		re, err := regexp.Compile(pattern.Pattern)
+	type compiledContentPattern struct {
+		re   *regexp.Regexp
+		desc string
+	}
+	contentPatterns := make([]compiledContentPattern, 0, len(rules.ForbidFileContent))
+	for _, p := range rules.ForbidFileContent {
+		re, err := regexp.Compile(p.Pattern)
 		if err != nil {
 			continue
 		}
-		for _, file := range files {
-			if isExcludedExtension(file, rules.ExcludeExtensions) {
-				continue
-			}
-			content, err := os.ReadFile(file)
-			if err != nil {
-				continue
-			}
-			if re.Match(content) {
-				desc := pattern.Description
-				if desc == "" {
-					desc = pattern.Pattern
-				}
-				result.Violations = append(result.Violations, Violation{
-					Rule:    "forbid_file_content",
-					Message: fmt.Sprintf("forbidden content in %s: %s", filepath.Base(file), desc),
-				})
-			}
+		desc := p.Description
+		if desc == "" {
+			desc = p.Pattern
 		}
+		contentPatterns = append(contentPatterns, compiledContentPattern{re: re, desc: desc})
 	}
 
+	type compiledSecretPattern struct {
+		re   *regexp.Regexp
+		desc string
+	}
+	secretPatterns := make([]compiledSecretPattern, 0, len(rules.RegexBlock))
 	for _, pattern := range rules.RegexBlock {
 		re, err := regexp.Compile(pattern)
 		if err != nil {
 			continue
 		}
+		secretPatterns = append(secretPatterns, compiledSecretPattern{
+			re:   re,
+			desc: describeSecretPattern(pattern),
+		})
+	}
+
+	if len(contentPatterns) > 0 || len(secretPatterns) > 0 {
 		for _, file := range files {
 			if isExcludedExtension(file, rules.ExcludeExtensions) {
 				continue
 			}
-			content, err := os.ReadFile(file)
+			content, err := os.ReadFile(resolveEvalPath(workDir, file))
 			if err != nil {
 				continue
 			}
-			if re.Match(content) {
-				desc := describeSecretPattern(pattern)
-				result.Violations = append(result.Violations, Violation{
-					Rule:    "secret_detected",
-					Message: fmt.Sprintf("%s in %s - remove before committing", desc, filepath.Base(file)),
-				})
+			for _, cp := range contentPatterns {
+				if cp.re.Match(content) {
+					result.Violations = append(result.Violations, Violation{
+						Rule:    "forbid_file_content",
+						Message: fmt.Sprintf("forbidden content in %s: %s", filepath.Base(file), cp.desc),
+					})
+				}
+			}
+			for _, sp := range secretPatterns {
+				if sp.re.Match(content) {
+					result.Violations = append(result.Violations, Violation{
+						Rule:    "secret_detected",
+						Message: fmt.Sprintf("%s in %s - remove before committing", sp.desc, filepath.Base(file)),
+					})
+				}
 			}
 		}
 	}

@@ -1,5 +1,7 @@
 package policy
 
+import "github.com/ashavijit/hookrunner/internal/config"
+
 type PolicyRef struct {
 	URL string `json:"url" yaml:"url"`
 }
@@ -134,4 +136,58 @@ func appendUnique(base, items []string) []string {
 		}
 	}
 	return result
+}
+
+func FromConfigPolicies(p *config.Policies) *UserConfig {
+	if p == nil {
+		return nil
+	}
+	userCfg := &UserConfig{Type: p.Type}
+	for _, ref := range p.Policies {
+		userCfg.Policies = append(userCfg.Policies, PolicyRef{URL: ref.URL})
+	}
+	for _, lp := range p.LocalPolicies {
+		userCfg.LocalPolicies = append(userCfg.LocalPolicies, LocalPolicy{
+			Name:        lp.Name,
+			Version:     lp.Version,
+			Description: lp.Description,
+			Metadata:    lp.Metadata,
+			Rules:       ConvertConfigRules(lp.Rules),
+		})
+	}
+	return userCfg
+}
+
+func ConvertConfigRules(r config.PolicyRules) PolicyRules {
+	var cm *CommitMessageRule
+	if r.CommitMessage != nil {
+		cm = &CommitMessageRule{
+			Regex: r.CommitMessage.Regex,
+			Error: r.CommitMessage.Error,
+		}
+	}
+
+	patterns := make([]ForbiddenContentPattern, 0, len(r.ForbidFileContent))
+	for _, p := range r.ForbidFileContent {
+		patterns = append(patterns, ForbiddenContentPattern{
+			Pattern:     p.Pattern,
+			Description: p.Description,
+		})
+	}
+
+	return PolicyRules{
+		ForbidFiles:          r.ForbidFiles,
+		ForbidDirectories:    r.ForbidDirectories,
+		ForbidFileExtensions: r.ForbidFileExtensions,
+		RequiredFiles:        r.RequiredFiles,
+		MaxFileSizeKB:        r.MaxFileSizeKB,
+		MaxFilesChanged:      r.MaxFilesChanged,
+		ForbidFileContent:    patterns,
+		RegexBlock:           r.RegexBlock,
+		ExcludeExtensions:    r.ExcludeExtensions,
+		CommitMessage:        cm,
+		EnforceHooks:         r.EnforceHooks,
+		HookTimeBudgetMs:     r.HookTimeBudgetMs,
+		MaxParallelHooks:     r.MaxParallelHooks,
+	}
 }

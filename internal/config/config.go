@@ -24,11 +24,13 @@ type Hook struct {
 	Args        []string          `yaml:"args" json:"args"`
 	FixArgs     []string          `yaml:"fix_args" json:"fix_args"`
 	Files       string            `yaml:"files" json:"files"`
+	FilesCmd    string            `yaml:"files_cmd" json:"files_cmd"`
 	Glob        string            `yaml:"glob" json:"glob"`
 	Exclude     string            `yaml:"exclude" json:"exclude"`
 	Root        string            `yaml:"root" json:"root"`
 	Timeout     string            `yaml:"timeout" json:"timeout"`
 	After       string            `yaml:"after" json:"after"`
+	DependsOn   []string          `yaml:"depends_on" json:"depends_on"`
 	Skip        string            `yaml:"skip" json:"skip"`
 	Only        string            `yaml:"only" json:"only"`
 	Tags        []string          `yaml:"tags" json:"tags"`
@@ -62,6 +64,7 @@ type PolicyRules struct {
 	MaxFileSizeKB        int                       `yaml:"max_file_size_kb" json:"max_file_size_kb"`
 	MaxFilesChanged      int                       `yaml:"max_files_changed" json:"max_files_changed"`
 	ForbidFileContent    []ForbiddenContentPattern `yaml:"forbid_file_content" json:"forbid_file_content"`
+	RegexBlock           []string                  `yaml:"regex_block" json:"regex_block"`
 	ExcludeExtensions    []string                  `yaml:"exclude_extensions" json:"exclude_extensions"`
 	CommitMessage        *CommitMessageRule        `yaml:"commit_message" json:"commit_message"`
 	EnforceHooks         []string                  `yaml:"enforce_hooks" json:"enforce_hooks"`
@@ -85,6 +88,7 @@ type Policies struct {
 }
 
 type Config struct {
+	Extends     []string          `yaml:"extends" json:"extends"`
 	Tools       map[string]Tool   `yaml:"tools" json:"tools"`
 	Hooks       map[string][]Hook `yaml:"hooks" json:"hooks"`
 	Policies    *Policies         `yaml:"policies" json:"policies"`
@@ -102,11 +106,34 @@ func Load(dir string) (*Config, string, error) {
 			if err != nil {
 				return nil, path, err
 			}
+			cfg, err = resolveExtends(cfg, dir)
+			if err != nil {
+				return nil, path, err
+			}
 			cfg = mergeLocalConfig(cfg, dir)
 			return cfg, path, nil
 		}
 	}
 	return nil, "", fmt.Errorf("no config file found (hooks.yaml, hooks.yml, or hooks.json)")
+}
+
+func resolveExtends(cfg *Config, dir string) (*Config, error) {
+	if len(cfg.Extends) == 0 {
+		return cfg, nil
+	}
+	merged := &Config{}
+	for _, ext := range cfg.Extends {
+		extPath := ext
+		if !filepath.IsAbs(extPath) {
+			extPath = filepath.Join(dir, ext)
+		}
+		extCfg, err := loadFile(extPath)
+		if err != nil {
+			return nil, fmt.Errorf("failed to load extended config %s: %w", ext, err)
+		}
+		merged = mergeConfigs(merged, extCfg)
+	}
+	return mergeConfigs(merged, cfg), nil
 }
 
 func mergeLocalConfig(cfg *Config, dir string) *Config {
@@ -115,9 +142,11 @@ func mergeLocalConfig(cfg *Config, dir string) *Config {
 		path := filepath.Join(dir, name)
 		if _, err := os.Stat(path); err == nil {
 			local, err := loadFile(path)
-			if err == nil {
-				cfg = mergeConfigs(cfg, local)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "warning: failed to load %s: %v\n", path, err)
+				break
 			}
+			cfg = mergeConfigs(cfg, local)
 			break
 		}
 	}
@@ -133,6 +162,26 @@ func mergeConfigs(base, override *Config) *Config {
 	}
 	if override.ScriptsDir != "" {
 		base.ScriptsDir = override.ScriptsDir
+	}
+	if len(override.Tools) > 0 {
+		if base.Tools == nil {
+			base.Tools = make(map[string]Tool)
+		}
+		for name, t := range override.Tools {
+			base.Tools[name] = t
+		}
+	}
+	if override.Policies != nil {
+		if base.Policies == nil {
+			base.Policies = override.Policies
+		} else {
+			if override.Policies.Type != "" {
+				base.Policies.Type = override.Policies.Type
+			}
+			base.Policies.Policies = append(base.Policies.Policies, override.Policies.Policies...)
+			base.Policies.LocalPolicies = append(base.Policies.LocalPolicies, override.Policies.LocalPolicies...)
+			base.Policies.LuaScripts = append(base.Policies.LuaScripts, override.Policies.LuaScripts...)
+		}
 	}
 	for hookType, hooks := range override.Hooks {
 		if base.Hooks == nil {
@@ -228,10 +277,12 @@ policies:
   policies:
     - url: https://policies.example.dev/default.yaml
   localPolicies:
-    commit-style:
-      commit_message:
-        regex: "^(feat|fix|chore|docs|refactor|test):"
-        min_length: 10
+    - name: commit-style
+      version: local
+      rules:
+        commit_message:
+          regex: "^(feat|fix|chore|docs|refactor|test):"
+          error: "Commit message must follow conventional commits (e.g. feat: description)"
 
 hooks:
   pre-commit:

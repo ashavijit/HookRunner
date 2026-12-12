@@ -182,7 +182,106 @@ func TestDefaultConfig(t *testing.T) {
 		t.Error("default config should not be empty")
 	}
 
-	if len(content) < 100 {
-		t.Error("default config seems too short")
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "hooks.yaml"), []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, err := Load(dir)
+	if err != nil {
+		t.Fatalf("DefaultConfig should produce valid YAML: %v", err)
+	}
+	if cfg.Policies == nil || len(cfg.Policies.LocalPolicies) != 1 {
+		t.Fatalf("expected 1 local policy in DefaultConfig, got %+v", cfg.Policies)
+	}
+}
+
+func TestLoad_ExtendsAndLocalOverride(t *testing.T) {
+	dir := t.TempDir()
+	base := `
+tools:
+  lint:
+    version: "1.0.0"
+hooks:
+  pre-commit:
+    - name: fmt
+      run: echo fmt
+`
+	main := `
+extends:
+  - base.yaml
+hooks:
+  pre-commit:
+    - name: fmt
+      run: echo fmt-override
+    - name: vet
+      run: echo vet
+`
+	local := `
+parallel: true
+scripts_dir: .scripts
+exclude_tags: [slow]
+tools:
+  extra:
+    version: "2.0.0"
+policies:
+  type: raw
+  localPolicies:
+    - name: local-p
+      rules:
+        max_files_changed: 5
+hooks:
+  pre-commit:
+    - name: local-hook
+      run: echo local
+`
+	if err := os.WriteFile(filepath.Join(dir, "base.yaml"), []byte(base), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "hooks.yaml"), []byte(main), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "hooks-local.yaml"), []byte(local), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, _, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if !cfg.Parallel || cfg.ScriptsDir != ".scripts" || len(cfg.ExcludeTags) != 1 {
+		t.Errorf("local override not merged: %+v", cfg)
+	}
+	if cfg.GetTool("lint") == nil || cfg.GetTool("extra") == nil {
+		t.Errorf("expected both base and local tools, got %+v", cfg.Tools)
+	}
+	hooks := cfg.GetHooks("pre-commit")
+	if len(hooks) != 3 || hooks[0].Run != "echo fmt-override" {
+		t.Errorf("unexpected merged hooks: %+v", hooks)
+	}
+
+	// Invalid YAML and unsupported extension
+	_ = os.WriteFile(filepath.Join(dir, "bad.yaml"), []byte("hooks:\n  - [unclosed"), 0600)
+	if _, err := loadFile(filepath.Join(dir, "bad.yaml")); err == nil {
+		t.Error("expected YAML error")
+	}
+	_ = os.WriteFile(filepath.Join(dir, "bad.json"), []byte("{bad"), 0600)
+	if _, err := loadFile(filepath.Join(dir, "bad.json")); err == nil {
+		t.Error("expected JSON error")
+	}
+	if _, err := loadFile(filepath.Join(dir, "bad.txt")); err == nil {
+		t.Error("expected unsupported format error")
+	}
+
+	// Extends missing file & local invalid file warning
+	extErrDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(extErrDir, "hooks.yaml"), []byte("extends:\n  - missing.yaml\n"), 0600)
+	if _, _, err := Load(extErrDir); err == nil {
+		t.Error("expected error for missing extended config")
+	}
+	localWarnDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(localWarnDir, "hooks.yaml"), []byte("hooks:\n  pre-commit:\n    - name: a\n      run: echo a\n"), 0600)
+	_ = os.WriteFile(filepath.Join(localWarnDir, "hooks-local.yaml"), []byte("hooks:\n  - [bad"), 0600)
+	if cfg2, _, err := Load(localWarnDir); err != nil || cfg2 == nil {
+		t.Errorf("expected Load to succeed with warning on bad local override: %v", err)
 	}
 }

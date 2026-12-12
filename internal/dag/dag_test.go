@@ -177,3 +177,23 @@ func TestNewGraph(t *testing.T) {
 		t.Error("Nodes should be empty")
 	}
 }
+
+func TestBuildGraph_DependsOn(t *testing.T) {
+	hooks := []config.Hook{
+		{Name: "fmt"},
+		{Name: "vet"},
+		{Name: "test", DependsOn: []string{"fmt", "vet"}},
+	}
+
+	g := BuildGraph(hooks)
+	plan := g.GetExecutionPlan()
+	if len(plan) != 2 {
+		t.Fatalf("expected 2 levels, got %d", len(plan))
+	}
+	if len(plan[0]) != 2 || plan[0][0].Name != "fmt" || plan[0][1].Name != "vet" {
+		t.Errorf("expected deterministic [fmt, vet] in level 0, got %+v", plan[0])
+	}
+	if len(plan[1]) != 1 || plan[1][0].Name != "test" {
+		t.Errorf("expected [test] in level 1, got %+v", plan[1])
+	}
+}

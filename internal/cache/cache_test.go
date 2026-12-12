@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/ashavijit/hookrunner/internal/config"
 )
 
 func TestNew(t *testing.T) {
@@ -140,5 +142,38 @@ func TestFileChange_InvalidatesCache(t *testing.T) {
 	}
 	if len(uncached) != 1 {
 		t.Error("modified file should be uncached")
+	}
+}
+
+func TestComputeHookConfigHash_AndMissingFile(t *testing.T) {
+	c := New(t.TempDir())
+	h1 := ComputeHookConfigHash(config.Hook{
+		Name:    "lint",
+		Tool:    "eslint",
+		Args:    []string{"."},
+		FixArgs: []string{"--fix", "."},
+		Env:     map[string]string{"A": "1", "B": "2"},
+	}, false)
+	h2 := ComputeHookConfigHash(config.Hook{
+		Name:    "lint",
+		Tool:    "eslint",
+		Args:    []string{"."},
+		FixArgs: []string{"--fix", "."},
+		Env:     map[string]string{"B": "2", "A": "1"},
+	}, true)
+	if h1 == h2 {
+		t.Error("fix=true should produce a different hash")
+	}
+
+	missing := filepath.Join(t.TempDir(), "does-not-exist.go")
+	if err := c.MarkPassed("lint", []string{missing}, h1); err != nil {
+		t.Fatalf("MarkPassed should skip missing files cleanly: %v", err)
+	}
+	if err := c.Invalidate("lint", []string{missing}, h1); err != nil {
+		t.Fatalf("Invalidate should skip missing files cleanly: %v", err)
+	}
+	cached, uncached := c.IsCached("lint", []string{missing}, h1)
+	if len(cached) != 0 || len(uncached) != 1 {
+		t.Errorf("expected missing file to be uncached, got cached=%d uncached=%d", len(cached), len(uncached))
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -15,13 +16,25 @@ import (
 	"github.com/ashavijit/hookrunner/internal/dag"
 	"github.com/ashavijit/hookrunner/internal/executor"
 	"github.com/ashavijit/hookrunner/internal/git"
+	"github.com/ashavijit/hookrunner/internal/migrate"
 	"github.com/ashavijit/hookrunner/internal/policy"
 	"github.com/ashavijit/hookrunner/internal/presets"
 	"github.com/ashavijit/hookrunner/internal/tool"
 	"github.com/ashavijit/hookrunner/internal/version"
 	"github.com/fatih/color"
 	"github.com/spf13/cobra"
+	"gopkg.in/yaml.v3"
 )
+
+// ExitError signals a non-zero exit code without bypassing deferred cleanup.
+type ExitError struct {
+	Code    int
+	Message string
+}
+
+func (e *ExitError) Error() string {
+	return e.Message
+}
 
 var (
 	allFiles   bool
@@ -30,9 +43,15 @@ var (
 	fix        bool
 	noFailFast bool
 	dryRun     bool
+	jsonOutput bool
 	noColor    bool
 	cleanRoom  bool
+	assumeYes  bool
 	useCache   bool
+	noStash    bool
+	forceRun   bool
+	skipFlags  []string
+	onlyFlags  []string
 	language   string
 )
 
@@ -55,10 +74,16 @@ var uninstallCmd = &cobra.Command{
 }
 
 var runCmd = &cobra.Command{
-	Use:   "run [hook-type]",
+	Use:   "run [hook-type] [hook-args...]",
 	Short: "Run specified hook",
-	Args:  cobra.ExactArgs(1),
+	Args:  cobra.MinimumNArgs(1),
 	RunE:  runHook,
+}
+
+var migrateCmd = &cobra.Command{
+	Use:   "migrate",
+	Short: "Migrate from lefthook.yml, .pre-commit-config.yaml, or .husky/",
+	RunE:  runMigrate,
 }
 
 var runCmdCmd = &cobra.Command{
@@ -149,15 +174,21 @@ func init() {
 	runCmd.Flags().BoolVar(&fix, "fix", false, "Run in fix mode")
 	runCmd.Flags().BoolVar(&noFailFast, "no-fail-fast", false, "Continue on failure")
 	runCmd.Flags().BoolVar(&dryRun, "dry-run", false, "Show what would run without executing")
+	runCmd.Flags().BoolVar(&jsonOutput, "json", false, "Output results as JSON")
 	runCmd.Flags().BoolVar(&noColor, "no-color", false, "Disable colored output")
 	runCmd.Flags().BoolVar(&cleanRoom, "clean-room", false, "Run hooks in an isolated directory with only staged files")
+	runCmd.Flags().BoolVarP(&assumeYes, "yes", "y", false, "Skip interactive confirmation prompts")
 	runCmd.Flags().BoolVar(&useCache, "cached", false, "Skip hooks for unchanged files")
+	runCmd.Flags().BoolVar(&noStash, "no-stash", false, "Do not stash unstaged changes before pre-commit")
+	runCmd.Flags().BoolVar(&forceRun, "force", false, "Run hooks ignoring cache and skip conditions")
+	runCmd.Flags().StringSliceVar(&skipFlags, "skip", nil, "Hook names to skip")
+	runCmd.Flags().StringSliceVar(&onlyFlags, "only", nil, "Run only specified hook names")
 
 	initCmd.Flags().StringVar(&language, "lang", "", "Language preset (go, nodejs, python, java, ruby, rust)")
 
 	policyCmd.AddCommand(policyListCmd, policyFetchCmd, policyClearCmd)
 	cacheCmd.AddCommand(cacheClearCmd)
-	rootCmd.AddCommand(installCmd, uninstallCmd, runCmd, runCmdCmd, listCmd, doctorCmd, initCmd, presetsCmd, policyCmd, versionCmd, validateCmd, cacheCmd)
+	rootCmd.AddCommand(installCmd, uninstallCmd, runCmd, runCmdCmd, listCmd, doctorCmd, initCmd, presetsCmd, policyCmd, versionCmd, validateCmd, cacheCmd, migrateCmd)
 }
 
 func Execute() error {
@@ -184,7 +215,18 @@ func runInstall(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	hookTypes := []string{"pre-commit", "pre-push", "commit-msg"}
+	hookSet := make(map[string]bool)
+	for _, ht := range git.AllHookTypes {
+		hookSet[ht] = true
+	}
+	for ht := range cfg.Hooks {
+		hookSet[ht] = true
+	}
+	hookTypes := make([]string, 0, len(hookSet))
+	for ht := range hookSet {
+		hookTypes = append(hookTypes, ht)
+	}
+	sort.Strings(hookTypes)
 	installed := 0
 
 	for _, hookType := range hookTypes {
@@ -209,10 +251,9 @@ func runUninstall(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("not inside a git repository")
 	}
 
-	hookTypes := []string{"pre-commit", "pre-push", "commit-msg"}
 	removed := 0
 
-	for _, hookType := range hookTypes {
+	for _, hookType := range git.AllHookTypes {
 		if err := git.UninstallHook(hookType); err != nil {
 			return fmt.Errorf("failed to uninstall %s hook: %w", hookType, err)
 		}
@@ -235,9 +276,21 @@ func promptConfirm(message string) bool {
 	return response == "y" || response == "yes"
 }
 
+func resolveWorkDir() (string, error) {
+	if root, err := git.FindRepoRoot(); err == nil && root != "" {
+		return root, nil
+	}
+	return os.Getwd()
+}
+
 func runHook(cmd *cobra.Command, args []string) error {
+	if os.Getenv("HOOKRUNNER") == "0" || os.Getenv("LEFTHOOK") == "0" {
+		return nil
+	}
+
 	hookType := args[0]
-	workDir, err := os.Getwd()
+	hookArgs := args[1:]
+	workDir, err := resolveWorkDir()
 	if err != nil {
 		return err
 	}
@@ -252,9 +305,22 @@ func runHook(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("no hooks configured for %s", hookType)
 	}
 
+	var commitMsg string
+	if hookType == "commit-msg" || hookType == "prepare-commit-msg" {
+		if len(hookArgs) > 0 && hookArgs[0] != "" {
+			msgBytes, readErr := os.ReadFile(hookArgs[0])
+			if readErr != nil {
+				return fmt.Errorf("failed to read commit message file %s: %w", hookArgs[0], readErr)
+			}
+			commitMsg = strings.TrimSpace(string(msgBytes))
+		}
+	}
+
 	var files []string
 	if allFiles {
 		files, err = git.GetAllFiles()
+	} else if hookType == "pre-push" {
+		files, err = git.GetPushFiles()
 	} else {
 		files, err = git.GetStagedFiles()
 	}
@@ -262,21 +328,25 @@ func runHook(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	if len(files) == 0 && !allFiles {
-		fmt.Println("No staged files")
+	if len(files) == 0 && !allFiles && hookType != "commit-msg" && hookType != "prepare-commit-msg" && hookType != "pre-push" {
+		if !quiet && !jsonOutput {
+			fmt.Println("No staged files")
+		}
 		return nil
 	}
 
 	executionDir := workDir
 	if cleanRoom {
-		yellow := color.New(color.FgYellow).SprintFunc()
-		fmt.Println(yellow("Clean-room mode:"), "Hooks will run in an isolated temporary directory")
-		fmt.Println(yellow("Warning:"), "This excludes all unstaged changes and untracked files.")
-		fmt.Println()
+		if !assumeYes && !quiet && !jsonOutput {
+			yellow := color.New(color.FgYellow).SprintFunc()
+			fmt.Println(yellow("Clean-room mode:"), "Hooks will run in an isolated temporary directory")
+			fmt.Println(yellow("Warning:"), "This excludes all unstaged changes and untracked files.")
+			fmt.Println()
 
-		if !promptConfirm("Proceed with clean-room execution?") {
-			fmt.Println("Aborted.")
-			return nil
+			if !promptConfirm("Proceed with clean-room execution?") {
+				fmt.Println("Aborted.")
+				return nil
+			}
 		}
 
 		cleanRoomDir, crErr := git.CreateCleanRoom()
@@ -285,12 +355,23 @@ func runHook(cmd *cobra.Command, args []string) error {
 		}
 		defer func() {
 			if cleanupErr := git.CleanupCleanRoom(cleanRoomDir); cleanupErr != nil {
-				fmt.Printf("Warning: failed to clean up temp directory: %v\n", cleanupErr)
+				fmt.Fprintf(os.Stderr, "Warning: failed to clean up temp directory: %v\n", cleanupErr)
 			}
 		}()
 
 		executionDir = cleanRoomDir
-		fmt.Printf("Running hooks in: %s\n\n", executionDir)
+		if !quiet && !jsonOutput {
+			fmt.Printf("Running hooks in: %s\n\n", executionDir)
+		}
+	} else if hookType == "pre-commit" && !noStash && !dryRun && !allFiles && git.IsInsideWorkTree() {
+		stashed, stashErr := git.StashUnstaged()
+		if stashErr == nil && stashed {
+			defer func() {
+				if popErr := git.PopStash(); popErr != nil {
+					fmt.Fprintf(os.Stderr, "Warning: %v\n", popErr)
+				}
+			}()
+		}
 	}
 
 	cacheDir := filepath.Join(workDir, ".hooks", "cache")
@@ -301,52 +382,56 @@ func runHook(cmd *cobra.Command, args []string) error {
 		color.NoColor = true
 	}
 
-	if useCache {
+	if useCache && verbose && !quiet && !jsonOutput {
 		gitignorePath := filepath.Join(workDir, ".gitignore")
-		data, err := os.ReadFile(gitignorePath)
-		if err != nil || !strings.Contains(string(data), ".hookrunner") {
-			f, ferr := os.OpenFile(gitignorePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-			if ferr == nil {
-				if len(data) > 0 && data[len(data)-1] != '\n' {
-					_, _ = f.WriteString("\n") //nolint:errcheck // best-effort gitignore update
-				}
-				_, _ = f.WriteString(".hookrunner/\n") //nolint:errcheck // best-effort gitignore update
-				f.Close()
-				if !quiet {
-					fmt.Println("Added '.hookrunner/' to .gitignore")
-				}
-			}
+		if data, readErr := os.ReadFile(gitignorePath); readErr != nil || !strings.Contains(string(data), ".hookrunner") {
+			fmt.Println("Tip: add '.hookrunner/' to your .gitignore")
 		}
 	}
 
+	skipList := append(executor.ParseSkipEnv(), skipFlags...)
 	opts := executor.Options{
-		Verbose:   verbose,
-		Quiet:     quiet,
-		Fix:       fix,
-		FailFast:  !noFailFast,
-		DryRun:    dryRun,
-		NoColor:   noColor,
-		UseCache:  useCache,
-		SkipHooks: executor.ParseSkipEnv(),
+		Verbose:    verbose,
+		Quiet:      quiet,
+		Fix:        fix,
+		FailFast:   !noFailFast,
+		DryRun:     dryRun,
+		JSONOutput: jsonOutput,
+		NoColor:    noColor,
+		UseCache:   useCache,
+		Force:      forceRun,
+		SkipHooks:  skipList,
+		OnlyHooks:  onlyFlags,
+		HookArgs:   hookArgs,
+		CommitMsg:  commitMsg,
 	}
 	exec.SetOptions(opts)
 
-	policyResult := exec.CheckPolicies(files, "")
+	policyResult := exec.CheckPolicies(files, commitMsg)
 	if policyResult != nil && !policyResult.Passed {
-		executor.PrintPolicyResult(policyResult, quiet)
-		fmt.Println()
-		os.Exit(1)
+		if jsonOutput {
+			_ = executor.PrintResultsJSON(nil, policyResult)
+		} else {
+			executor.PrintPolicyResult(policyResult, quiet)
+			fmt.Println()
+		}
+		return &ExitError{Code: 1, Message: "policy check failed"}
 	}
 
 	results := exec.Run(hookType, files, allFiles)
-	executor.PrintResults(results, verbose, quiet)
-
-	if policyResult != nil && !quiet {
-		executor.PrintPolicyResult(policyResult, quiet)
+	if jsonOutput {
+		if err := executor.PrintResultsJSON(results, policyResult); err != nil {
+			return err
+		}
+	} else {
+		executor.PrintResults(results, verbose, quiet)
+		if policyResult != nil && !quiet {
+			executor.PrintPolicyResult(policyResult, quiet)
+		}
 	}
 
 	if executor.HasFailure(results) {
-		os.Exit(1)
+		return &ExitError{Code: 1, Message: "one or more hooks failed"}
 	}
 
 	return nil
@@ -398,7 +483,11 @@ func runList(cmd *cobra.Command, args []string) error {
 
 	fmt.Printf("Config: %s\n\n", cfgPath)
 
-	hookTypes := []string{"pre-commit", "pre-push", "commit-msg"}
+	hookTypes := make([]string, 0, len(cfg.Hooks))
+	for ht := range cfg.Hooks {
+		hookTypes = append(hookTypes, ht)
+	}
+	sort.Strings(hookTypes)
 	for _, hookType := range hookTypes {
 		hooks := cfg.GetHooks(hookType)
 		if len(hooks) == 0 {
@@ -547,12 +636,13 @@ func runValidate(cmd *cobra.Command, args []string) error {
 	fmt.Printf("%s Config file: %s\n", green("[OK]"), cfgPath)
 
 	// Check 2: Hooks exist
-	hookTypes := []string{"pre-commit", "pre-push", "commit-msg"}
+	hookTypes := make([]string, 0, len(cfg.Hooks))
 	totalHooks := 0
-	for _, hookType := range hookTypes {
-		hooks := cfg.GetHooks(hookType)
+	for hookType, hooks := range cfg.Hooks {
+		hookTypes = append(hookTypes, hookType)
 		totalHooks += len(hooks)
 	}
+	sort.Strings(hookTypes)
 	if totalHooks == 0 {
 		fmt.Printf("%s No hooks configured\n", yellow("[WARN]"))
 		warnings++
@@ -570,27 +660,46 @@ func runValidate(cmd *cobra.Command, args []string) error {
 		graph := dag.BuildGraph(hooks)
 		if graph.HasCycle() {
 			fmt.Printf("%s %s hooks have circular dependency\n", red("[ERROR]"), hookType)
-			fmt.Println(yellow("Suggestion:") + " Check 'after' fields for cycles")
+			fmt.Println(yellow("Suggestion:") + " Check 'after' / 'depends_on' fields for cycles")
 			errors++
 		} else {
 			fmt.Printf("%s %s DAG is valid\n", green("[OK]"), hookType)
 		}
 
-		// Check 4: Hook names are unique
+		// Check 4: Hook names are unique and have a valid action
 		names := make(map[string]bool)
 		for _, h := range hooks {
-			if names[h.Name] {
+			if h.Name == "" {
+				fmt.Printf("%s Hook in %s is missing a 'name'\n", red("[ERROR]"), hookType)
+				errors++
+			} else if names[h.Name] {
 				fmt.Printf("%s Duplicate hook name '%s' in %s\n", red("[ERROR]"), h.Name, hookType)
 				errors++
 			}
 			names[h.Name] = true
+			if h.Tool == "" && h.Run == "" && h.Script == "" {
+				fmt.Printf("%s Hook '%s' must specify 'tool', 'run', or 'script'\n", red("[ERROR]"), h.Name)
+				errors++
+			}
+			if h.Timeout != "" {
+				if _, parseErr := time.ParseDuration(h.Timeout); parseErr != nil {
+					fmt.Printf("%s Hook '%s' has invalid timeout '%s': %v\n", red("[ERROR]"), h.Name, h.Timeout, parseErr)
+					errors++
+				}
+			}
 		}
 
-		// Check 5: 'after' references exist
+		// Check 5: 'after' and 'depends_on' references exist
 		for _, h := range hooks {
 			if h.After != "" && !names[h.After] {
 				fmt.Printf("%s Hook '%s' references unknown hook '%s' in 'after'\n", red("[ERROR]"), h.Name, h.After)
 				errors++
+			}
+			for _, dep := range h.DependsOn {
+				if !names[dep] {
+					fmt.Printf("%s Hook '%s' references unknown hook '%s' in 'depends_on'\n", red("[ERROR]"), h.Name, dep)
+					errors++
+				}
 			}
 		}
 
@@ -611,24 +720,23 @@ func runValidate(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	// Check 7: Tools are available
+	// Check 7: Tools are available (non-mutating check)
 	cacheDir := filepath.Join(workDir, ".hooks", "cache")
 	toolMgr := tool.NewManager(cacheDir)
 	checkedTools := make(map[string]bool)
 
 	for _, hookType := range hookTypes {
 		for _, h := range cfg.GetHooks(hookType) {
-			if checkedTools[h.Tool] {
+			if h.Tool == "" || checkedTools[h.Tool] {
 				continue
 			}
 			checkedTools[h.Tool] = true
 
-			_, err := toolMgr.EnsureTool(h.Tool, cfg.GetTool(h.Tool))
-			if err != nil {
-				fmt.Printf("%s Tool '%s' not available: %v\n", yellow("[WARN]"), h.Tool, err)
+			if !toolMgr.IsAvailable(h.Tool, cfg.GetTool(h.Tool)) {
+				fmt.Printf("%s Tool '%s' not found in PATH or config\n", yellow("[WARN]"), h.Tool)
 				warnings++
 			} else {
-				fmt.Printf("%s Tool '%s' found\n", green("[OK]"), h.Tool)
+				fmt.Printf("%s Tool '%s' available\n", green("[OK]"), h.Tool)
 			}
 		}
 	}
@@ -637,7 +745,7 @@ func runValidate(cmd *cobra.Command, args []string) error {
 	fmt.Println()
 	if errors > 0 {
 		fmt.Printf("%s Validation failed with %d error(s) and %d warning(s)\n", red("[FAIL]"), errors, warnings)
-		os.Exit(1)
+		return &ExitError{Code: 1, Message: "validation failed"}
 	} else if warnings > 0 {
 		fmt.Printf("%s Validation passed with %d warning(s)\n", yellow("[WARN]"), warnings)
 	} else {
@@ -688,7 +796,7 @@ func runPolicyList(cmd *cobra.Command, args []string) error {
 		cacheDir := filepath.Join(workDir, ".hooks", "cache")
 		registry := policy.NewRegistry(workDir, cacheDir)
 
-		userCfg := buildUserConfig(p)
+		userCfg := policy.FromConfigPolicies(p)
 
 		merged, err := registry.Load(userCfg)
 		if err != nil {
@@ -724,7 +832,7 @@ func runPolicyFetch(cmd *cobra.Command, args []string) error {
 	registry := policy.NewRegistry(workDir, cacheDir)
 
 	p := cfg.Policies
-	userCfg := buildUserConfig(p)
+	userCfg := policy.FromConfigPolicies(p)
 
 	if err := registry.Refresh(userCfg); err != nil {
 		return fmt.Errorf("failed to refresh: %w", err)
@@ -774,54 +882,32 @@ func runCacheClear(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-func buildUserConfig(p *config.Policies) *policy.UserConfig {
-	userCfg := &policy.UserConfig{Type: p.Type}
-
-	for _, ref := range p.Policies {
-		userCfg.Policies = append(userCfg.Policies, policy.PolicyRef{URL: ref.URL})
+func runMigrate(cmd *cobra.Command, args []string) error {
+	workDir, err := resolveWorkDir()
+	if err != nil {
+		return err
 	}
 
-	for _, lp := range p.LocalPolicies {
-		userCfg.LocalPolicies = append(userCfg.LocalPolicies, policy.LocalPolicy{
-			Name:        lp.Name,
-			Version:     lp.Version,
-			Description: lp.Description,
-			Metadata:    lp.Metadata,
-			Rules:       convertConfigRules(lp.Rules),
-		})
+	outPath := filepath.Join(workDir, "hooks.yaml")
+	if _, err := os.Stat(outPath); err == nil {
+		return fmt.Errorf("hooks.yaml already exists at %s", outPath)
 	}
 
-	return userCfg
-}
-
-func convertConfigRules(r config.PolicyRules) policy.PolicyRules {
-	var cm *policy.CommitMessageRule
-	if r.CommitMessage != nil {
-		cm = &policy.CommitMessageRule{
-			Regex: r.CommitMessage.Regex,
-			Error: r.CommitMessage.Error,
-		}
+	cfg, source, err := migrate.DetectAndMigrate(workDir)
+	if err != nil {
+		return err
 	}
 
-	patterns := make([]policy.ForbiddenContentPattern, 0, len(r.ForbidFileContent))
-	for _, p := range r.ForbidFileContent {
-		patterns = append(patterns, policy.ForbiddenContentPattern{
-			Pattern:     p.Pattern,
-			Description: p.Description,
-		})
+	data, err := yaml.Marshal(cfg)
+	if err != nil {
+		return fmt.Errorf("failed to marshal hooks.yaml: %w", err)
 	}
 
-	return policy.PolicyRules{
-		ForbidFiles:          r.ForbidFiles,
-		ForbidDirectories:    r.ForbidDirectories,
-		ForbidFileExtensions: r.ForbidFileExtensions,
-		RequiredFiles:        r.RequiredFiles,
-		MaxFileSizeKB:        r.MaxFileSizeKB,
-		MaxFilesChanged:      r.MaxFilesChanged,
-		ForbidFileContent:    patterns,
-		CommitMessage:        cm,
-		EnforceHooks:         r.EnforceHooks,
-		HookTimeBudgetMs:     r.HookTimeBudgetMs,
-		MaxParallelHooks:     r.MaxParallelHooks,
+	if err := os.WriteFile(outPath, data, 0600); err != nil {
+		return fmt.Errorf("failed to write hooks.yaml: %w", err)
 	}
+
+	fmt.Printf("Migrated %s -> %s\n", source, outPath)
+	fmt.Println("Run 'hookrunner validate' and 'hookrunner install' to activate.")
+	return nil
 }

@@ -1,6 +1,8 @@
 package dag
 
 import (
+	"sort"
+
 	"github.com/ashavijit/hookrunner/internal/config"
 )
 
@@ -32,8 +34,18 @@ func BuildGraph(hooks []config.Hook) *Graph {
 	}
 
 	for _, h := range hooks {
+		deps := make([]string, 0, 1+len(h.DependsOn))
 		if h.After != "" {
-			if parent, exists := g.Nodes[h.After]; exists {
+			deps = append(deps, h.After)
+		}
+		deps = append(deps, h.DependsOn...)
+		seenDep := make(map[string]bool)
+		for _, dep := range deps {
+			if dep == "" || seenDep[dep] {
+				continue
+			}
+			seenDep[dep] = true
+			if parent, exists := g.Nodes[dep]; exists {
 				child := g.Nodes[h.Name]
 				parent.Children = append(parent.Children, child)
 				child.InDegree++
@@ -46,17 +58,20 @@ func BuildGraph(hooks []config.Hook) *Graph {
 
 func (g *Graph) TopologicalSort() [][]*Node {
 	var levels [][]*Node
-	inDegree := make(map[string]int)
+	inDegree := make(map[string]int, len(g.Nodes))
+	names := make([]string, 0, len(g.Nodes))
 
 	for name, node := range g.Nodes {
 		inDegree[name] = node.InDegree
+		names = append(names, name)
 	}
+	sort.Strings(names)
 
 	for {
 		var currentLevel []*Node
 
-		for name, degree := range inDegree {
-			if degree == 0 {
+		for _, name := range names {
+			if inDegree[name] == 0 {
 				currentLevel = append(currentLevel, g.Nodes[name])
 				inDegree[name] = -1
 			}

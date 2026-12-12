@@ -1,13 +1,23 @@
 package main
 
 import (
+	"errors"
 	"os"
 
 	"github.com/ashavijit/hookrunner/internal/cli"
 )
 
-func main() {
+func run() int {
 	if err := cli.Execute(); err != nil {
-		os.Exit(1)
+		var exitErr *cli.ExitError
+		if errors.As(err, &exitErr) {
+			return exitErr.Code
+		}
+		return 1
 	}
+	return 0
+}
+
+func main() {
+	os.Exit(run())
 }

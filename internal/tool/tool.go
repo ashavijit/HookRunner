@@ -9,21 +9,39 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/ashavijit/hookrunner/internal/config"
 )
 
 type Manager struct {
 	CacheDir string
+	client   *http.Client
 }
 
 func NewManager(cacheDir string) *Manager {
-	return &Manager{CacheDir: cacheDir}
+	return &Manager{
+		CacheDir: cacheDir,
+		client:   &http.Client{Timeout: 60 * time.Second},
+	}
+}
+
+// IsAvailable checks whether a tool is cached or present in PATH without downloading it.
+func (m *Manager) IsAvailable(name string, tool *config.Tool) bool {
+	if tool == nil {
+		_, err := m.findSystemTool(name)
+		return err == nil
+	}
+	if _, err := os.Stat(m.getCachedPath(name, tool.Version)); err == nil {
+		return true
+	}
+	return tool.Install[runtime.GOOS] != ""
 }
 
 func (m *Manager) EnsureTool(name string, tool *config.Tool) (string, error) {
@@ -36,13 +54,17 @@ func (m *Manager) EnsureTool(name string, tool *config.Tool) (string, error) {
 		return cachedPath, nil
 	}
 
-	url := tool.Install[runtime.GOOS]
-	if url == "" {
+	rawURL := tool.Install[runtime.GOOS]
+	if rawURL == "" {
 		return "", fmt.Errorf("no download URL for %s on %s", name, runtime.GOOS)
 	}
 
-	if err := m.downloadAndExtract(name, tool.Version, url, tool.Checksum); err != nil {
+	if err := m.downloadAndExtract(name, tool.Version, rawURL, tool.Checksum); err != nil {
 		return "", err
+	}
+
+	if _, err := os.Stat(cachedPath); err != nil {
+		return "", fmt.Errorf("tool binary %s not found after extracting %s", cachedPath, rawURL)
 	}
 
 	return cachedPath, nil
@@ -64,9 +86,12 @@ func (m *Manager) getCachedPath(name, version string) string {
 	return filepath.Join(m.CacheDir, fmt.Sprintf("%s-%s", name, version), binName)
 }
 
-func (m *Manager) downloadAndExtract(name, version, url, checksum string) error {
+func (m *Manager) downloadAndExtract(name, version, rawURL, checksum string) error {
+	if m.client == nil {
+		m.client = &http.Client{Timeout: 60 * time.Second}
+	}
 	//nolint:gosec // G107: URL is from trusted config file
-	resp, err := http.Get(url)
+	resp, err := m.client.Get(rawURL)
 	if err != nil {
 		return fmt.Errorf("download failed: %w", err)
 	}
@@ -91,7 +116,7 @@ func (m *Manager) downloadAndExtract(name, version, url, checksum string) error 
 
 	if checksum != "" {
 		got := hex.EncodeToString(hasher.Sum(nil))
-		if got != checksum {
+		if !strings.EqualFold(got, strings.TrimSpace(checksum)) {
 			return fmt.Errorf("checksum mismatch: expected %s, got %s", checksum, got)
 		}
 	}
@@ -101,13 +126,25 @@ func (m *Manager) downloadAndExtract(name, version, url, checksum string) error 
 		return fmt.Errorf("failed to create cache dir: %w", err)
 	}
 
-	if strings.HasSuffix(url, ".tar.gz") || strings.HasSuffix(url, ".tgz") {
+	urlPath := rawURL
+	if parsed, parseErr := url.Parse(rawURL); parseErr == nil && parsed.Path != "" {
+		urlPath = parsed.Path
+	}
+
+	if strings.HasSuffix(urlPath, ".tar.gz") || strings.HasSuffix(urlPath, ".tgz") {
 		return m.extractTarGz(tmpFile.Name(), destDir, name)
-	} else if strings.HasSuffix(url, ".zip") {
+	} else if strings.HasSuffix(urlPath, ".zip") {
 		return m.extractZip(tmpFile.Name(), destDir, name)
 	}
 
-	return fmt.Errorf("unsupported archive format")
+	return fmt.Errorf("unsupported archive format for %s", urlPath)
+}
+
+func matchesToolBinary(baseName, toolName string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(baseName, toolName+".exe") || strings.EqualFold(baseName, toolName)
+	}
+	return baseName == toolName
 }
 
 func (m *Manager) extractTarGz(src, dest, toolName string) error {
@@ -138,7 +175,7 @@ func (m *Manager) extractTarGz(src, dest, toolName string) error {
 		}
 
 		baseName := filepath.Base(header.Name)
-		if strings.HasPrefix(baseName, toolName) {
+		if matchesToolBinary(baseName, toolName) {
 			destPath := filepath.Join(dest, baseName)
 			outFile, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY, 0755)
 			if err != nil {
@@ -168,7 +205,7 @@ func (m *Manager) extractZip(src, dest, toolName string) error {
 		}
 
 		baseName := filepath.Base(f.Name)
-		if strings.HasPrefix(baseName, toolName) {
+		if matchesToolBinary(baseName, toolName) {
 			destPath := filepath.Join(dest, baseName)
 			rc, err := f.Open()
 			if err != nil {

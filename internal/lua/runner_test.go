@@ -149,3 +149,71 @@ func TestRunScript_Invalid(t *testing.T) {
 		t.Error("expected error for invalid script")
 	}
 }
+
+func TestRunPolicy_SandboxBlocksOSAndPathTraversal(t *testing.T) {
+	tmpDir := t.TempDir()
+	r := NewRunner(tmpDir)
+
+	osScript := filepath.Join(tmpDir, "os_exec.lua")
+	if err := os.WriteFile(osScript, []byte(`os.execute("echo pwned")`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.RunPolicy(osScript, []string{}); err == nil {
+		t.Error("expected sandbox to block os.execute")
+	}
+
+	travScript := filepath.Join(tmpDir, "trav.lua")
+	if err := os.WriteFile(travScript, []byte(`
+local content, err = read_file("../../etc/passwd")
+if content ~= nil then
+	block("should not read outside workdir", "")
+end
+if err == nil then
+	block("expected error for traversal", "")
+end
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	results, err := r.RunPolicy(travScript, []string{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(results) != 0 {
+		t.Errorf("expected 0 violations, got %+v", results)
+	}
+}
+
+func TestRunPolicy_ReadFileMatchPassAndRunScriptPrint(t *testing.T) {
+	tmpDir := t.TempDir()
+	r := NewRunner(tmpDir)
+
+	if err := os.WriteFile(filepath.Join(tmpDir, "hello.txt"), []byte("world"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	scriptPath := filepath.Join(tmpDir, "helpers.lua")
+	script := `
+local data, err = read_file("hello.txt")
+if data ~= "world" then
+	block("unexpected content", "hello.txt")
+end
+if not match("hello.txt", "*.txt") then
+	block("match failed", "hello.txt")
+end
+pass()
+`
+	if err := os.WriteFile(scriptPath, []byte(script), 0600); err != nil {
+		t.Fatal(err)
+	}
+	results, err := r.RunPolicy(scriptPath, []string{"hello.txt"})
+	if err != nil || len(results) != 0 {
+		t.Fatalf("expected 0 violations, got err=%v results=%+v", err, results)
+	}
+
+	printScript := filepath.Join(tmpDir, "print.lua")
+	if err := os.WriteFile(printScript, []byte(`print("hello from lua")`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.RunScript(printScript); err != nil {
+		t.Fatalf("RunScript print failed: %v", err)
+	}
+}

@@ -47,6 +47,9 @@ func (c *Cache) SetInMemory(url string, policy *RemotePolicy) {
 }
 
 func (c *Cache) GetFromDisk(url string) (*RemotePolicy, *CacheMetadata, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
 	key := c.KeyFor(url)
 	cacheDir := filepath.Join(c.dir, "sha256_"+key)
 
@@ -76,6 +79,9 @@ func (c *Cache) GetFromDisk(url string) (*RemotePolicy, *CacheMetadata, error) {
 }
 
 func (c *Cache) SaveToDisk(url string, policy *RemotePolicy, policyData []byte, etag string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	key := c.KeyFor(url)
 	cacheDir := filepath.Join(c.dir, "sha256_"+key)
 
@@ -94,11 +100,39 @@ func (c *Cache) SaveToDisk(url string, policy *RemotePolicy, policyData []byte, 
 		return err
 	}
 
-	if err := os.WriteFile(filepath.Join(cacheDir, "metadata.json"), metaData, 0600); err != nil {
+	if err := writeAtomic(filepath.Join(cacheDir, "metadata.json"), metaData, 0600); err != nil {
 		return err
 	}
 
-	return os.WriteFile(filepath.Join(cacheDir, "policy.yaml"), policyData, 0600)
+	return writeAtomic(filepath.Join(cacheDir, "policy.yaml"), policyData, 0600)
+}
+
+func writeAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
 }
 
 func (c *Cache) Clear() error {

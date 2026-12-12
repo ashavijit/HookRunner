@@ -1,7 +1,14 @@
 package policy
 
 import (
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/ashavijit/hookrunner/internal/config"
 )
 
 func TestPolicyRules_Merge(t *testing.T) {
@@ -154,5 +161,211 @@ func TestParseRemotePolicy(t *testing.T) {
 	}
 	if policy.Rules.MaxFilesChanged != 10 {
 		t.Errorf("got max_files_changed %d, want 10", policy.Rules.MaxFilesChanged)
+	}
+}
+
+func TestEvaluateInDir_AllRules(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "secret.go"), []byte("package main\nconst k = \"AKIA1234567890ABCDEF\"\n// TODO: fix"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "big.bin"), make([]byte, 2048), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "notes.md"), []byte("password=12345"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	rules := &PolicyRules{
+		ForbidFiles:          []string{`\.bin$`},
+		ForbidFileExtensions: []string{".exe"},
+		RequiredFiles:        []string{"README.md"},
+		MaxFileSizeKB:        1,
+		ForbidFileContent:    []ForbiddenContentPattern{{Pattern: "TODO", Description: "no todo"}},
+		RegexBlock:           []string{"AKIA[0-9A-Z]{16}", "(?i)password="},
+		ExcludeExtensions:    []string{".md"},
+		CommitMessage:        &CommitMessageRule{Regex: "^feat:", Error: "must start with feat:"},
+	}
+
+	res := EvaluateInDir(rules, dir, []string{"secret.go", "big.bin", "bad.exe", "notes.md"}, "bad msg")
+	if res.Passed {
+		t.Fatal("expected policy evaluation to fail")
+	}
+	s := res.String()
+	if !strings.Contains(s, "forbid_files") || !strings.Contains(s, "secret_detected") || !strings.Contains(s, "commit_message") {
+		t.Errorf("unexpected EvalResult.String(): %s", s)
+	}
+	if strings.Contains(s, "notes.md") {
+		t.Errorf("excluded extension .md should not trigger content/secret violation: %s", s)
+	}
+}
+
+func TestFromConfigPolicies_AndRegistry(t *testing.T) {
+	p := &config.Policies{
+		Type: "raw",
+		LocalPolicies: []config.LocalPolicy{{
+			Name:    "lp",
+			Version: "",
+			Rules: config.PolicyRules{
+				MaxFilesChanged:   5,
+				ExcludeExtensions: []string{".md"},
+				RegexBlock:        []string{"AKIA[0-9A-Z]{16}"},
+				CommitMessage:     &config.CommitMessageRule{Regex: "^feat:"},
+				ForbidFileContent: []config.ForbiddenContentPattern{{Pattern: "FIXME"}},
+			},
+		}},
+	}
+	uc := FromConfigPolicies(p)
+	if uc == nil || len(uc.LocalPolicies) != 1 || len(uc.LocalPolicies[0].Rules.ExcludeExtensions) != 1 {
+		t.Fatalf("unexpected FromConfigPolicies output: %+v", uc)
+	}
+	lp := uc.LocalPolicies[0]
+	if err := ValidateLocalPolicy(&lp); err != nil || lp.Identifier() != "lp@local" {
+		t.Errorf("ValidateLocalPolicy / Identifier failed: %v, %s", err, lp.Identifier())
+	}
+
+	reg := NewRegistry(t.TempDir(), t.TempDir())
+	merged, err := reg.Load(uc)
+	if err != nil || merged == nil || merged.EffectiveRules.MaxFilesChanged != 5 {
+		t.Fatalf("Registry.Load failed: %v, %+v", err, merged)
+	}
+	if err := reg.Refresh(uc); err != nil {
+		t.Fatalf("Registry.Refresh failed: %v", err)
+	}
+	if err := reg.ClearCache(); err != nil {
+		t.Fatalf("Registry.ClearCache failed: %v", err)
+	}
+}
+
+func TestFetcher_WithHTTPTest(t *testing.T) {
+	etag := `"v1"`
+	calls := 0
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.Method == http.MethodHead && r.Header.Get("If-None-Match") == etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		if r.URL.Path == "/bad" {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("ETag", etag)
+		_, _ = w.Write([]byte("name: remote-sec\nversion: \"1.0\"\nrules:\n  max_files_changed: 10\n"))
+	}))
+	defer srv.Close()
+
+	f := NewFetcher(t.TempDir())
+	f.client = srv.Client()
+
+	// HTTP rejected
+	if _, err := f.LoadPolicy("http://example.com/p.yaml"); err == nil {
+		t.Error("expected HTTPS required error")
+	}
+
+	// First fetch from network -> saves to memory & disk
+	pol, err := f.LoadPolicy(srv.URL + "/p.yaml")
+	if err != nil || pol.Name != "remote-sec" {
+		t.Fatalf("LoadPolicy failed: %v, %+v", err, pol)
+	}
+
+	// Second fetch hits memory cache
+	if _, err := f.LoadPolicy(srv.URL + "/p.yaml"); err != nil {
+		t.Fatalf("memory cache fetch failed: %v", err)
+	}
+
+	// New fetcher hits disk cache + ETag 304
+	f2 := NewFetcher(filepath.Dir(f.cache.dir))
+	f2.client = srv.Client()
+	pol2, err := f2.LoadPolicy(srv.URL + "/p.yaml")
+	if err != nil || pol2.Name != "remote-sec" {
+		t.Fatalf("disk+ETag fetch failed: %v", err)
+	}
+
+	// Network error falls back to stale disk cache
+	srv.Close()
+	f3 := NewFetcher(filepath.Dir(f.cache.dir))
+	if pol3, err := f3.LoadPolicy(srv.URL + "/p.yaml"); err != nil || pol3.Name != "remote-sec" {
+		t.Fatalf("expected stale disk fallback, got err=%v pol=%+v", err, pol3)
+	}
+
+	// ValidatePolicy edge cases & Merge coverage
+	pID := &RemotePolicy{ID: "my-id", Version: "1.2.3"}
+	if err := ValidatePolicy(pID); err != nil || pID.Name != "my-id" {
+		t.Errorf("expected ID fallback, got err=%v name=%s", err, pID.Name)
+	}
+	if err := ValidatePolicy(&RemotePolicy{Name: "x", Version: "bad-ver"}); err == nil {
+		t.Error("expected invalid semver error")
+	}
+	if err := ValidateLocalPolicy(&LocalPolicy{}); err == nil {
+		t.Error("expected missing name error")
+	}
+
+	m := (&PolicyRules{}).Merge(PolicyRules{
+		MaxFileSizeKB:    100,
+		MaxParallelHooks: 4,
+		HookTimeBudgetMs: map[string]int{"lint": 500},
+	})
+	if m.MaxFileSizeKB != 100 || m.MaxParallelHooks != 4 || m.HookTimeBudgetMs["lint"] != 500 {
+		t.Errorf("unexpected Merge result: %+v", m)
+	}
+
+	// JSON & invalid remote policy parsing, Registry nil/error, fallback secret desc
+	if p, err := ParseRemotePolicy([]byte(`{"name":"j"}`)); err != nil || p.Name != "j" {
+		t.Errorf("JSON ParseRemotePolicy failed: %v, %+v", err, p)
+	}
+	if _, err := ParseRemotePolicy([]byte(`{invalid`)); err == nil {
+		t.Error("expected invalid policy format error")
+	}
+	reg := NewRegistry(t.TempDir(), t.TempDir())
+	if m, err := reg.Load(nil); err != nil || m != nil {
+		t.Errorf("expected nil for nil config: %v, %+v", err, m)
+	}
+	if _, err := reg.Load(&UserConfig{Policies: []PolicyRef{{URL: "http://bad"}}}); err == nil {
+		t.Error("expected error for http policy URL")
+	}
+	if got := describeSecretPattern("custom-pattern"); got != "Potential secret/credential detected" {
+		t.Errorf("unexpected fallback secret description: %s", got)
+	}
+
+	// RemotePolicy.Identifier without version & checkNotModified with empty etag
+	if got := (&RemotePolicy{Name: "p"}).Identifier(); got != "p" {
+		t.Errorf("expected 'p', got %s", got)
+	}
+	f4 := NewFetcher(t.TempDir())
+	if ok, err := f4.checkNotModified("https://example.com", ""); err != nil || ok {
+		t.Errorf("expected false, nil for empty etag: ok=%v err=%v", ok, err)
+	}
+	if err := f4.ClearCache(); err != nil {
+		t.Errorf("ClearCache failed: %v", err)
+	}
+
+	// Oversized policy rejected
+	bigSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(make([]byte, maxPolicySizeBytes+10))
+	}))
+	defer bigSrv.Close()
+	f5 := NewFetcher(t.TempDir())
+	f5.client = bigSrv.Client()
+	if _, err := f5.LoadPolicy(bigSrv.URL + "/big.yaml"); err == nil {
+		t.Error("expected oversized policy error")
+	}
+	if FromConfigPolicies(nil) != nil {
+		t.Error("expected nil for nil policies")
+	}
+
+	// Registry.Load & Refresh with live TLS server
+	regSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("name: reg-pol\nversion: \"1.0\"\nrules:\n  max_files_changed: 7\n"))
+	}))
+	defer regSrv.Close()
+	reg2 := NewRegistry(t.TempDir(), t.TempDir())
+	reg2.fetcher.client = regSrv.Client()
+	uc := &UserConfig{Type: "raw", Policies: []PolicyRef{{URL: regSrv.URL + "/r.yaml"}}}
+	if m, err := reg2.Load(uc); err != nil || m.EffectiveRules.MaxFilesChanged != 7 {
+		t.Fatalf("Registry.Load remote failed: %v, %+v", err, m)
+	}
+	if err := reg2.Refresh(uc); err != nil {
+		t.Fatalf("Registry.Refresh remote failed: %v", err)
 	}
 }

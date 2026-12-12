@@ -90,6 +90,8 @@ func (f *Fetcher) checkNotModified(url, etag string) (bool, error) {
 	return resp.StatusCode == http.StatusNotModified, nil
 }
 
+const maxPolicySizeBytes = 5 * 1024 * 1024
+
 func (f *Fetcher) fetchFromNetwork(url string) (*RemotePolicy, []byte, string, error) {
 	resp, err := f.client.Get(url)
 	if err != nil {
@@ -101,9 +103,12 @@ func (f *Fetcher) fetchFromNetwork(url string) (*RemotePolicy, []byte, string, e
 		return nil, nil, "", fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 
-	data, err := io.ReadAll(resp.Body)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxPolicySizeBytes+1))
 	if err != nil {
 		return nil, nil, "", err
+	}
+	if len(data) > maxPolicySizeBytes {
+		return nil, nil, "", fmt.Errorf("policy exceeds maximum size of %d bytes", maxPolicySizeBytes)
 	}
 
 	policy, err := ParseRemotePolicy(data)
